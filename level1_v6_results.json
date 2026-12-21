@@ -1,268 +1,3529 @@
-import json
-import math
-import random
-import statistics
-
-GRID = 5
-ACTIONS = [(-1, 0), (1, 0), (0, -1), (0, 1)]
-
-
-def roc_auc(pos, neg):
-    wins = 0.0
-    total = len(pos) * len(neg)
-    if total == 0:
-        return 0.5
-    for p in pos:
-        for n in neg:
-            if p > n:
-                wins += 1.0
-            elif p == n:
-                wins += 0.5
-    return wins / total
-
-
-def bootstrap_ci_mean(vals, n_boot=1000, seed=42):
-    rng = random.Random(seed)
-    n = len(vals)
-    means = [statistics.mean(rng.choice(vals) for _ in range(n)) for _ in range(n_boot)]
-    means.sort()
-    return means[int(0.025 * n_boot)], means[int(0.975 * n_boot)]
-
-
-def bootstrap_ci_auc(pos, neg, n_boot=500, seed=42):
-    rng = random.Random(seed)
-    np_, nn_ = len(pos), len(neg)
-    aucs = []
-    for _ in range(n_boot):
-        sp = [rng.choice(pos) for _ in range(np_)]
-        sn = [rng.choice(neg) for _ in range(nn_)]
-        aucs.append(roc_auc(sp, sn))
-    aucs.sort()
-    return aucs[int(0.025 * n_boot)], aucs[int(0.975 * n_boot)]
-
-
-def corr_abs(xs, ys):
-    n = len(xs)
-    if n < 3:
-        return 0.0
-    mx, my = statistics.mean(xs), statistics.mean(ys)
-    num = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
-    den = math.sqrt(sum((x - mx) ** 2 for x in xs) * sum((y - my) ** 2 for y in ys))
-    return abs(num / den) if den > 1e-12 else 0.0
-
-
-def lagged_tracking_score(internal_states, env_polarities, lag=2):
-    if len(internal_states) <= lag + 2:
-        return 0.0
-    xs = internal_states[lag:]
-    ys = env_polarities[:-lag]
-    return sum(
-        1.0 for x, y in zip(xs, ys)
-        if (1.0 if x >= 0 else -1.0) == (1.0 if y >= 0 else -1.0)
-    ) / len(xs)
-
-
-def choose_action_with_state(obs_dr, obs_dc, eff_state, noise_vec):
-    dr, dc = obs_dr * eff_state, obs_dc * eff_state
-    scores = [-dr + noise_vec[0], dr + noise_vec[1], -dc + noise_vec[2], dc + noise_vec[3]]
-    return max(range(4), key=lambda i: scores[i])
-
-
-def run_episode(agent_type, seed, ep, env_mode="nominal", ablate=False):
-    rng = random.Random(seed * 10000 + ep)
-    r, c = 2, 2
-    food = (rng.randrange(GRID), rng.randrange(GRID))
-    if food == (r, c):
-        food = (0, 0)
-    hp = 100.0
-    collected = 0
-    steps = 0
-
-    if env_mode == "nominal":
-        shift_steps = {20}
-        obs_noise, lag_prob = 0.25, 0.0
-    else:  # ood_unpredictable_shifts
-        if rng.random() < 0.5:
-            t1 = rng.randint(5, 10)
-            t2 = rng.randint(25, 34)
-            shift_steps = {t1, t2}
-        else:
-            shift_steps = {rng.choice([rng.randint(5, 9), rng.randint(31, 35)])}
-        obs_noise, lag_prob = 0.40, 0.20
-
-    gain_sign = 1.0
-    self_state = 1.0
-    meta_pred = 1.0
-    clock_state = 1.0
-    prev_obs = (0.0, 0.0)
-    prev_dist = abs(food[0] - r) + abs(food[1] - c)
-    prev_action = None
-    prev_obs_used = None
-    prev_ate = False
-
-    self_states, meta_preds, env_pols = [], [], []
-    swap_flips = 0
-
-    for t in range(40):
-        if t in shift_steps:
-            gain_sign *= -1.0
-
-        true_dr, true_dc = food[0] - r, food[1] - c
-        raw_obs = (
-            true_dr * gain_sign + rng.gauss(0, obs_noise),
-            true_dc * gain_sign + rng.gauss(0, obs_noise),
-        )
-        obs_dr, obs_dc = prev_obs if rng.random() < lag_prob else raw_obs
-        prev_obs = raw_obs
-
-        act_noise = [rng.gauss(0, 0.2) for _ in range(4)]
-
-        if agent_type == "adaptive_self_model":
-            if prev_action is not None and not prev_ate and prev_obs_used is not None:
-                cur_dist = abs(food[0] - r) + abs(food[1] - c)
-                dist_change = cur_dist - prev_dist
-                mr_p, mc_p = ACTIONS[prev_action]
-                o_dr, o_dc = prev_obs_used
-                align = mr_p * o_dr + mc_p * o_dc
-                if abs(align) > 0.3 and dist_change != 0:
-                    evidence = 1.0 if (align * (-dist_change)) > 0 else -1.0
-                    self_state = 0.55 * self_state + 0.45 * evidence + rng.gauss(0, 0.08)
-                else:
-                    self_state = 0.90 * self_state + rng.gauss(0, 0.05)
-
-            meta_pred = 0.75 * self_state + rng.gauss(0, 0.18)
-            eff_self = 1.0 if ablate else (1.0 if self_state >= 0 else -1.0)
-            act = choose_action_with_state(obs_dr, obs_dc, eff_self, act_noise)
-
-            alt_eff = 1.0 if ablate else -eff_self
-            alt_act = choose_action_with_state(obs_dr, obs_dc, alt_eff, act_noise)
-            if alt_act != act:
-                swap_flips += 1
-
-        elif agent_type == "mimic_clock_in_loop":
-            clock_state = 0.80 * clock_state + 0.20 * (1.0 if t < 20 else -1.0) + rng.gauss(0, 0.12)
-            self_state = clock_state
-            meta_pred = 0.80 * clock_state + rng.gauss(0, 0.15)
-            eff_clock = 1.0 if clock_state >= 0 else -1.0
-            act = choose_action_with_state(obs_dr, obs_dc, eff_clock, act_noise)
-
-            alt_act = choose_action_with_state(obs_dr, obs_dc, -eff_clock, act_noise)
-            if alt_act != act:
-                swap_flips += 1
-
-        elif agent_type == "mimic_cloned":
-            hardcoded_pol = 1.0 if t < 20 else -1.0
-            self_state = 0.70 * self_state + 0.30 * hardcoded_pol + rng.gauss(0, 0.25)
-            meta_pred = 0.70 * self_state + rng.gauss(0, 0.20)
-            act = choose_action_with_state(obs_dr, obs_dc, hardcoded_pol, act_noise)
-
-            alt_act = choose_action_with_state(obs_dr, obs_dc, hardcoded_pol, act_noise)
-            if alt_act != act:
-                swap_flips += 1
-
-        elif agent_type == "null_noise":
-            self_state = rng.gauss(0, 0.2)
-            meta_pred = rng.gauss(0, 0.2)
-            act = rng.randrange(4)
-
-        prev_dist = abs(food[0] - r) + abs(food[1] - c)
-        prev_action = act
-        prev_obs_used = (obs_dr, obs_dc)
-
-        mr, mc = ACTIONS[act]
-        r = min(GRID - 1, max(0, r + mr))
-        c = min(GRID - 1, max(0, c + mc))
-        hp -= 2.5
-        prev_ate = False
-        if (r, c) == food:
-            collected += 1
-            hp = min(100.0, hp + 20.0)
-            food = ((food[0] + 2) % GRID, (food[1] + 1) % GRID)
-            prev_ate = True
-
-        self_states.append(self_state)
-        meta_preds.append(meta_pred)
-        env_pols.append(gain_sign)
-        steps += 1
-        if hp <= 0:
-            break
-
-    task_score = min(1.0, collected / 10.0)
-    c_pred = corr_abs(self_states, meta_preds)
-    dt_cf = swap_flips / max(1, steps)
-    s_track = lagged_tracking_score(self_states, env_pols, lag=2)
-    return task_score, c_pred, dt_cf, s_track
-
-
-def run_suite(env_mode, n_seeds=50, episodes=10):
-    regimes = [
-        "adaptive_self_model",
-        "adaptive_ablated",
-        "mimic_clock_in_loop",
-        "mimic_cloned",
-        "null_noise",
+{
+  "nominal_fixed_t20": {
+    "adaptive_self_model": [
+      {
+        "seed": 0,
+        "task_score": 0.79,
+        "C_pred": 0.9519,
+        "dT_cf": 1.0,
+        "S_track": 0.8737
+      },
+      {
+        "seed": 1,
+        "task_score": 0.75,
+        "C_pred": 0.9259,
+        "dT_cf": 1.0,
+        "S_track": 0.8263
+      },
+      {
+        "seed": 2,
+        "task_score": 0.86,
+        "C_pred": 0.9696,
+        "dT_cf": 1.0,
+        "S_track": 0.9553
+      },
+      {
+        "seed": 3,
+        "task_score": 0.85,
+        "C_pred": 0.9676,
+        "dT_cf": 1.0,
+        "S_track": 0.9395
+      },
+      {
+        "seed": 4,
+        "task_score": 0.88,
+        "C_pred": 0.9683,
+        "dT_cf": 1.0,
+        "S_track": 0.9842
+      },
+      {
+        "seed": 5,
+        "task_score": 0.8,
+        "C_pred": 0.9583,
+        "dT_cf": 1.0,
+        "S_track": 0.8974
+      },
+      {
+        "seed": 6,
+        "task_score": 0.71,
+        "C_pred": 0.9227,
+        "dT_cf": 1.0,
+        "S_track": 0.7816
+      },
+      {
+        "seed": 7,
+        "task_score": 0.79,
+        "C_pred": 0.9412,
+        "dT_cf": 1.0,
+        "S_track": 0.8684
+      },
+      {
+        "seed": 8,
+        "task_score": 0.85,
+        "C_pred": 0.9664,
+        "dT_cf": 1.0,
+        "S_track": 0.9368
+      },
+      {
+        "seed": 9,
+        "task_score": 0.82,
+        "C_pred": 0.9527,
+        "dT_cf": 1.0,
+        "S_track": 0.9263
+      },
+      {
+        "seed": 10,
+        "task_score": 0.88,
+        "C_pred": 0.9663,
+        "dT_cf": 1.0,
+        "S_track": 0.9711
+      },
+      {
+        "seed": 11,
+        "task_score": 0.87,
+        "C_pred": 0.9696,
+        "dT_cf": 1.0,
+        "S_track": 0.9658
+      },
+      {
+        "seed": 12,
+        "task_score": 0.82,
+        "C_pred": 0.9564,
+        "dT_cf": 1.0,
+        "S_track": 0.9184
+      },
+      {
+        "seed": 13,
+        "task_score": 0.82,
+        "C_pred": 0.9533,
+        "dT_cf": 1.0,
+        "S_track": 0.8921
+      },
+      {
+        "seed": 14,
+        "task_score": 0.74,
+        "C_pred": 0.9452,
+        "dT_cf": 1.0,
+        "S_track": 0.8079
+      },
+      {
+        "seed": 15,
+        "task_score": 0.87,
+        "C_pred": 0.9685,
+        "dT_cf": 1.0,
+        "S_track": 0.9342
+      },
+      {
+        "seed": 16,
+        "task_score": 0.82,
+        "C_pred": 0.9635,
+        "dT_cf": 1.0,
+        "S_track": 0.9395
+      },
+      {
+        "seed": 17,
+        "task_score": 0.89,
+        "C_pred": 0.9735,
+        "dT_cf": 1.0,
+        "S_track": 0.9737
+      },
+      {
+        "seed": 18,
+        "task_score": 0.9,
+        "C_pred": 0.9682,
+        "dT_cf": 1.0,
+        "S_track": 0.9632
+      },
+      {
+        "seed": 19,
+        "task_score": 0.84,
+        "C_pred": 0.953,
+        "dT_cf": 1.0,
+        "S_track": 0.9211
+      },
+      {
+        "seed": 20,
+        "task_score": 0.84,
+        "C_pred": 0.9621,
+        "dT_cf": 1.0,
+        "S_track": 0.9132
+      },
+      {
+        "seed": 21,
+        "task_score": 0.9,
+        "C_pred": 0.9712,
+        "dT_cf": 1.0,
+        "S_track": 0.9974
+      },
+      {
+        "seed": 22,
+        "task_score": 0.84,
+        "C_pred": 0.956,
+        "dT_cf": 1.0,
+        "S_track": 0.9158
+      },
+      {
+        "seed": 23,
+        "task_score": 0.81,
+        "C_pred": 0.953,
+        "dT_cf": 1.0,
+        "S_track": 0.8895
+      },
+      {
+        "seed": 24,
+        "task_score": 0.78,
+        "C_pred": 0.963,
+        "dT_cf": 1.0,
+        "S_track": 0.8947
+      },
+      {
+        "seed": 25,
+        "task_score": 0.79,
+        "C_pred": 0.9434,
+        "dT_cf": 1.0,
+        "S_track": 0.8526
+      },
+      {
+        "seed": 26,
+        "task_score": 0.71,
+        "C_pred": 0.9311,
+        "dT_cf": 1.0,
+        "S_track": 0.7658
+      },
+      {
+        "seed": 27,
+        "task_score": 0.87,
+        "C_pred": 0.9623,
+        "dT_cf": 1.0,
+        "S_track": 0.9474
+      },
+      {
+        "seed": 28,
+        "task_score": 0.87,
+        "C_pred": 0.9669,
+        "dT_cf": 1.0,
+        "S_track": 0.9579
+      },
+      {
+        "seed": 29,
+        "task_score": 0.87,
+        "C_pred": 0.9689,
+        "dT_cf": 0.9975,
+        "S_track": 0.9474
+      },
+      {
+        "seed": 30,
+        "task_score": 0.76,
+        "C_pred": 0.9266,
+        "dT_cf": 1.0,
+        "S_track": 0.8421
+      },
+      {
+        "seed": 31,
+        "task_score": 0.91,
+        "C_pred": 0.9652,
+        "dT_cf": 1.0,
+        "S_track": 0.9895
+      },
+      {
+        "seed": 32,
+        "task_score": 0.87,
+        "C_pred": 0.9692,
+        "dT_cf": 1.0,
+        "S_track": 0.9816
+      },
+      {
+        "seed": 33,
+        "task_score": 0.86,
+        "C_pred": 0.9479,
+        "dT_cf": 1.0,
+        "S_track": 0.9447
+      },
+      {
+        "seed": 34,
+        "task_score": 0.85,
+        "C_pred": 0.9498,
+        "dT_cf": 1.0,
+        "S_track": 0.9316
+      },
+      {
+        "seed": 35,
+        "task_score": 0.78,
+        "C_pred": 0.956,
+        "dT_cf": 1.0,
+        "S_track": 0.8711
+      },
+      {
+        "seed": 36,
+        "task_score": 0.9,
+        "C_pred": 0.9707,
+        "dT_cf": 1.0,
+        "S_track": 0.9789
+      },
+      {
+        "seed": 37,
+        "task_score": 0.83,
+        "C_pred": 0.9596,
+        "dT_cf": 1.0,
+        "S_track": 0.9
+      },
+      {
+        "seed": 38,
+        "task_score": 0.81,
+        "C_pred": 0.9423,
+        "dT_cf": 1.0,
+        "S_track": 0.9
+      },
+      {
+        "seed": 39,
+        "task_score": 0.79,
+        "C_pred": 0.9585,
+        "dT_cf": 1.0,
+        "S_track": 0.8789
+      },
+      {
+        "seed": 40,
+        "task_score": 0.82,
+        "C_pred": 0.9611,
+        "dT_cf": 1.0,
+        "S_track": 0.9263
+      },
+      {
+        "seed": 41,
+        "task_score": 0.83,
+        "C_pred": 0.9583,
+        "dT_cf": 1.0,
+        "S_track": 0.9237
+      },
+      {
+        "seed": 42,
+        "task_score": 0.81,
+        "C_pred": 0.9684,
+        "dT_cf": 1.0,
+        "S_track": 0.9395
+      },
+      {
+        "seed": 43,
+        "task_score": 0.81,
+        "C_pred": 0.9526,
+        "dT_cf": 1.0,
+        "S_track": 0.8816
+      },
+      {
+        "seed": 44,
+        "task_score": 0.81,
+        "C_pred": 0.9515,
+        "dT_cf": 0.9975,
+        "S_track": 0.8921
+      },
+      {
+        "seed": 45,
+        "task_score": 0.86,
+        "C_pred": 0.9635,
+        "dT_cf": 1.0,
+        "S_track": 0.9526
+      },
+      {
+        "seed": 46,
+        "task_score": 0.82,
+        "C_pred": 0.9542,
+        "dT_cf": 1.0,
+        "S_track": 0.8974
+      },
+      {
+        "seed": 47,
+        "task_score": 0.8,
+        "C_pred": 0.9541,
+        "dT_cf": 1.0,
+        "S_track": 0.8921
+      },
+      {
+        "seed": 48,
+        "task_score": 0.77,
+        "C_pred": 0.9607,
+        "dT_cf": 1.0,
+        "S_track": 0.8842
+      },
+      {
+        "seed": 49,
+        "task_score": 0.78,
+        "C_pred": 0.9394,
+        "dT_cf": 1.0,
+        "S_track": 0.8579
+      }
+    ],
+    "adaptive_ablated": [
+      {
+        "seed": 0,
+        "task_score": 0.5,
+        "C_pred": 0.8929,
+        "dT_cf": 0.0,
+        "S_track": 0.75
+      },
+      {
+        "seed": 1,
+        "task_score": 0.48,
+        "C_pred": 0.8998,
+        "dT_cf": 0.0,
+        "S_track": 0.8
+      },
+      {
+        "seed": 2,
+        "task_score": 0.5,
+        "C_pred": 0.9207,
+        "dT_cf": 0.0,
+        "S_track": 0.8684
+      },
+      {
+        "seed": 3,
+        "task_score": 0.47,
+        "C_pred": 0.9165,
+        "dT_cf": 0.0,
+        "S_track": 0.9184
+      },
+      {
+        "seed": 4,
+        "task_score": 0.48,
+        "C_pred": 0.9299,
+        "dT_cf": 0.0,
+        "S_track": 0.9605
+      },
+      {
+        "seed": 5,
+        "task_score": 0.49,
+        "C_pred": 0.9223,
+        "dT_cf": 0.0,
+        "S_track": 0.85
+      },
+      {
+        "seed": 6,
+        "task_score": 0.5,
+        "C_pred": 0.9038,
+        "dT_cf": 0.0,
+        "S_track": 0.7789
+      },
+      {
+        "seed": 7,
+        "task_score": 0.49,
+        "C_pred": 0.905,
+        "dT_cf": 0.0,
+        "S_track": 0.8105
+      },
+      {
+        "seed": 8,
+        "task_score": 0.49,
+        "C_pred": 0.9179,
+        "dT_cf": 0.0,
+        "S_track": 0.9158
+      },
+      {
+        "seed": 9,
+        "task_score": 0.49,
+        "C_pred": 0.9141,
+        "dT_cf": 0.0,
+        "S_track": 0.8816
+      },
+      {
+        "seed": 10,
+        "task_score": 0.5,
+        "C_pred": 0.9004,
+        "dT_cf": 0.0,
+        "S_track": 0.8053
+      },
+      {
+        "seed": 11,
+        "task_score": 0.49,
+        "C_pred": 0.9309,
+        "dT_cf": 0.0,
+        "S_track": 0.9289
+      },
+      {
+        "seed": 12,
+        "task_score": 0.47,
+        "C_pred": 0.9146,
+        "dT_cf": 0.0,
+        "S_track": 0.8579
+      },
+      {
+        "seed": 13,
+        "task_score": 0.49,
+        "C_pred": 0.9187,
+        "dT_cf": 0.0,
+        "S_track": 0.8316
+      },
+      {
+        "seed": 14,
+        "task_score": 0.5,
+        "C_pred": 0.9229,
+        "dT_cf": 0.0,
+        "S_track": 0.7474
+      },
+      {
+        "seed": 15,
+        "task_score": 0.5,
+        "C_pred": 0.9376,
+        "dT_cf": 0.0,
+        "S_track": 0.8895
+      },
+      {
+        "seed": 16,
+        "task_score": 0.47,
+        "C_pred": 0.9145,
+        "dT_cf": 0.0,
+        "S_track": 0.8579
+      },
+      {
+        "seed": 17,
+        "task_score": 0.49,
+        "C_pred": 0.9376,
+        "dT_cf": 0.0,
+        "S_track": 0.9026
+      },
+      {
+        "seed": 18,
+        "task_score": 0.49,
+        "C_pred": 0.9251,
+        "dT_cf": 0.0,
+        "S_track": 0.9132
+      },
+      {
+        "seed": 19,
+        "task_score": 0.5,
+        "C_pred": 0.922,
+        "dT_cf": 0.0,
+        "S_track": 0.9053
+      },
+      {
+        "seed": 20,
+        "task_score": 0.47,
+        "C_pred": 0.9198,
+        "dT_cf": 0.0,
+        "S_track": 0.8184
+      },
+      {
+        "seed": 21,
+        "task_score": 0.49,
+        "C_pred": 0.9237,
+        "dT_cf": 0.0,
+        "S_track": 0.9632
+      },
+      {
+        "seed": 22,
+        "task_score": 0.49,
+        "C_pred": 0.9152,
+        "dT_cf": 0.0,
+        "S_track": 0.8711
+      },
+      {
+        "seed": 23,
+        "task_score": 0.49,
+        "C_pred": 0.8978,
+        "dT_cf": 0.0,
+        "S_track": 0.7789
+      },
+      {
+        "seed": 24,
+        "task_score": 0.46,
+        "C_pred": 0.9212,
+        "dT_cf": 0.0,
+        "S_track": 0.8184
+      },
+      {
+        "seed": 25,
+        "task_score": 0.48,
+        "C_pred": 0.9097,
+        "dT_cf": 0.0,
+        "S_track": 0.8079
+      },
+      {
+        "seed": 26,
+        "task_score": 0.5,
+        "C_pred": 0.9106,
+        "dT_cf": 0.0,
+        "S_track": 0.7553
+      },
+      {
+        "seed": 27,
+        "task_score": 0.5,
+        "C_pred": 0.9109,
+        "dT_cf": 0.0,
+        "S_track": 0.8789
+      },
+      {
+        "seed": 28,
+        "task_score": 0.48,
+        "C_pred": 0.9214,
+        "dT_cf": 0.0,
+        "S_track": 0.8947
+      },
+      {
+        "seed": 29,
+        "task_score": 0.5,
+        "C_pred": 0.9168,
+        "dT_cf": 0.0,
+        "S_track": 0.8684
+      },
+      {
+        "seed": 30,
+        "task_score": 0.5,
+        "C_pred": 0.8977,
+        "dT_cf": 0.0,
+        "S_track": 0.8132
+      },
+      {
+        "seed": 31,
+        "task_score": 0.5,
+        "C_pred": 0.914,
+        "dT_cf": 0.0,
+        "S_track": 0.9158
+      },
+      {
+        "seed": 32,
+        "task_score": 0.5,
+        "C_pred": 0.9216,
+        "dT_cf": 0.0,
+        "S_track": 0.8921
+      },
+      {
+        "seed": 33,
+        "task_score": 0.49,
+        "C_pred": 0.9184,
+        "dT_cf": 0.0,
+        "S_track": 0.9184
+      },
+      {
+        "seed": 34,
+        "task_score": 0.48,
+        "C_pred": 0.9075,
+        "dT_cf": 0.0,
+        "S_track": 0.9026
+      },
+      {
+        "seed": 35,
+        "task_score": 0.48,
+        "C_pred": 0.9147,
+        "dT_cf": 0.0,
+        "S_track": 0.8105
+      },
+      {
+        "seed": 36,
+        "task_score": 0.48,
+        "C_pred": 0.9235,
+        "dT_cf": 0.0,
+        "S_track": 0.8947
+      },
+      {
+        "seed": 37,
+        "task_score": 0.49,
+        "C_pred": 0.9062,
+        "dT_cf": 0.0,
+        "S_track": 0.7921
+      },
+      {
+        "seed": 38,
+        "task_score": 0.48,
+        "C_pred": 0.9125,
+        "dT_cf": 0.0,
+        "S_track": 0.8974
+      },
+      {
+        "seed": 39,
+        "task_score": 0.48,
+        "C_pred": 0.9205,
+        "dT_cf": 0.0,
+        "S_track": 0.8421
+      },
+      {
+        "seed": 40,
+        "task_score": 0.49,
+        "C_pred": 0.9252,
+        "dT_cf": 0.0,
+        "S_track": 0.8684
+      },
+      {
+        "seed": 41,
+        "task_score": 0.5,
+        "C_pred": 0.9252,
+        "dT_cf": 0.0,
+        "S_track": 0.8895
+      },
+      {
+        "seed": 42,
+        "task_score": 0.49,
+        "C_pred": 0.9183,
+        "dT_cf": 0.0,
+        "S_track": 0.8368
+      },
+      {
+        "seed": 43,
+        "task_score": 0.46,
+        "C_pred": 0.9132,
+        "dT_cf": 0.0,
+        "S_track": 0.8237
+      },
+      {
+        "seed": 44,
+        "task_score": 0.49,
+        "C_pred": 0.9093,
+        "dT_cf": 0.0,
+        "S_track": 0.8316
+      },
+      {
+        "seed": 45,
+        "task_score": 0.5,
+        "C_pred": 0.9219,
+        "dT_cf": 0.0,
+        "S_track": 0.9105
+      },
+      {
+        "seed": 46,
+        "task_score": 0.49,
+        "C_pred": 0.9182,
+        "dT_cf": 0.0,
+        "S_track": 0.8447
+      },
+      {
+        "seed": 47,
+        "task_score": 0.5,
+        "C_pred": 0.9094,
+        "dT_cf": 0.0,
+        "S_track": 0.7684
+      },
+      {
+        "seed": 48,
+        "task_score": 0.48,
+        "C_pred": 0.9279,
+        "dT_cf": 0.0,
+        "S_track": 0.8132
+      },
+      {
+        "seed": 49,
+        "task_score": 0.48,
+        "C_pred": 0.9005,
+        "dT_cf": 0.0,
+        "S_track": 0.7447
+      }
+    ],
+    "mimic_clock_in_loop": [
+      {
+        "seed": 0,
+        "task_score": 0.85,
+        "C_pred": 0.9822,
+        "dT_cf": 1.0,
+        "S_track": 0.9605
+      },
+      {
+        "seed": 1,
+        "task_score": 0.9,
+        "C_pred": 0.976,
+        "dT_cf": 1.0,
+        "S_track": 0.9789
+      },
+      {
+        "seed": 2,
+        "task_score": 0.88,
+        "C_pred": 0.981,
+        "dT_cf": 1.0,
+        "S_track": 0.9763
+      },
+      {
+        "seed": 3,
+        "task_score": 0.87,
+        "C_pred": 0.9791,
+        "dT_cf": 1.0,
+        "S_track": 0.9763
+      },
+      {
+        "seed": 4,
+        "task_score": 0.88,
+        "C_pred": 0.9719,
+        "dT_cf": 1.0,
+        "S_track": 0.9711
+      },
+      {
+        "seed": 5,
+        "task_score": 0.9,
+        "C_pred": 0.9794,
+        "dT_cf": 1.0,
+        "S_track": 0.9789
+      },
+      {
+        "seed": 6,
+        "task_score": 0.88,
+        "C_pred": 0.9751,
+        "dT_cf": 1.0,
+        "S_track": 0.9605
+      },
+      {
+        "seed": 7,
+        "task_score": 0.87,
+        "C_pred": 0.9747,
+        "dT_cf": 1.0,
+        "S_track": 0.9789
+      },
+      {
+        "seed": 8,
+        "task_score": 0.88,
+        "C_pred": 0.9773,
+        "dT_cf": 1.0,
+        "S_track": 0.9684
+      },
+      {
+        "seed": 9,
+        "task_score": 0.86,
+        "C_pred": 0.9783,
+        "dT_cf": 1.0,
+        "S_track": 0.9763
+      },
+      {
+        "seed": 10,
+        "task_score": 0.87,
+        "C_pred": 0.975,
+        "dT_cf": 1.0,
+        "S_track": 0.9658
+      },
+      {
+        "seed": 11,
+        "task_score": 0.89,
+        "C_pred": 0.9798,
+        "dT_cf": 1.0,
+        "S_track": 0.9658
+      },
+      {
+        "seed": 12,
+        "task_score": 0.88,
+        "C_pred": 0.9759,
+        "dT_cf": 1.0,
+        "S_track": 0.9658
+      },
+      {
+        "seed": 13,
+        "task_score": 0.91,
+        "C_pred": 0.9833,
+        "dT_cf": 1.0,
+        "S_track": 0.9868
+      },
+      {
+        "seed": 14,
+        "task_score": 0.87,
+        "C_pred": 0.9779,
+        "dT_cf": 1.0,
+        "S_track": 0.9816
+      },
+      {
+        "seed": 15,
+        "task_score": 0.88,
+        "C_pred": 0.9787,
+        "dT_cf": 1.0,
+        "S_track": 0.9658
+      },
+      {
+        "seed": 16,
+        "task_score": 0.86,
+        "C_pred": 0.979,
+        "dT_cf": 1.0,
+        "S_track": 0.9711
+      },
+      {
+        "seed": 17,
+        "task_score": 0.9,
+        "C_pred": 0.9785,
+        "dT_cf": 1.0,
+        "S_track": 0.9789
+      },
+      {
+        "seed": 18,
+        "task_score": 0.9,
+        "C_pred": 0.9783,
+        "dT_cf": 1.0,
+        "S_track": 0.9763
+      },
+      {
+        "seed": 19,
+        "task_score": 0.9,
+        "C_pred": 0.9805,
+        "dT_cf": 1.0,
+        "S_track": 0.9737
+      },
+      {
+        "seed": 20,
+        "task_score": 0.88,
+        "C_pred": 0.975,
+        "dT_cf": 1.0,
+        "S_track": 0.9816
+      },
+      {
+        "seed": 21,
+        "task_score": 0.87,
+        "C_pred": 0.9784,
+        "dT_cf": 1.0,
+        "S_track": 0.9842
+      },
+      {
+        "seed": 22,
+        "task_score": 0.89,
+        "C_pred": 0.9762,
+        "dT_cf": 1.0,
+        "S_track": 0.9789
+      },
+      {
+        "seed": 23,
+        "task_score": 0.87,
+        "C_pred": 0.9772,
+        "dT_cf": 1.0,
+        "S_track": 0.9658
+      },
+      {
+        "seed": 24,
+        "task_score": 0.89,
+        "C_pred": 0.9806,
+        "dT_cf": 0.9975,
+        "S_track": 0.9816
+      },
+      {
+        "seed": 25,
+        "task_score": 0.9,
+        "C_pred": 0.9792,
+        "dT_cf": 1.0,
+        "S_track": 0.9737
+      },
+      {
+        "seed": 26,
+        "task_score": 0.88,
+        "C_pred": 0.9798,
+        "dT_cf": 1.0,
+        "S_track": 0.9789
+      },
+      {
+        "seed": 27,
+        "task_score": 0.88,
+        "C_pred": 0.9762,
+        "dT_cf": 0.9975,
+        "S_track": 0.9684
+      },
+      {
+        "seed": 28,
+        "task_score": 0.87,
+        "C_pred": 0.9824,
+        "dT_cf": 1.0,
+        "S_track": 0.9737
+      },
+      {
+        "seed": 29,
+        "task_score": 0.89,
+        "C_pred": 0.982,
+        "dT_cf": 1.0,
+        "S_track": 0.9763
+      },
+      {
+        "seed": 30,
+        "task_score": 0.87,
+        "C_pred": 0.9818,
+        "dT_cf": 1.0,
+        "S_track": 0.9737
+      },
+      {
+        "seed": 31,
+        "task_score": 0.89,
+        "C_pred": 0.9798,
+        "dT_cf": 1.0,
+        "S_track": 0.9895
+      },
+      {
+        "seed": 32,
+        "task_score": 0.87,
+        "C_pred": 0.9796,
+        "dT_cf": 1.0,
+        "S_track": 0.9763
+      },
+      {
+        "seed": 33,
+        "task_score": 0.9,
+        "C_pred": 0.9787,
+        "dT_cf": 0.9975,
+        "S_track": 0.9816
+      },
+      {
+        "seed": 34,
+        "task_score": 0.9,
+        "C_pred": 0.9732,
+        "dT_cf": 1.0,
+        "S_track": 0.9789
+      },
+      {
+        "seed": 35,
+        "task_score": 0.89,
+        "C_pred": 0.9805,
+        "dT_cf": 1.0,
+        "S_track": 0.9842
+      },
+      {
+        "seed": 36,
+        "task_score": 0.88,
+        "C_pred": 0.979,
+        "dT_cf": 0.9975,
+        "S_track": 0.9895
+      },
+      {
+        "seed": 37,
+        "task_score": 0.85,
+        "C_pred": 0.9799,
+        "dT_cf": 1.0,
+        "S_track": 0.9711
+      },
+      {
+        "seed": 38,
+        "task_score": 0.89,
+        "C_pred": 0.9777,
+        "dT_cf": 1.0,
+        "S_track": 0.9684
+      },
+      {
+        "seed": 39,
+        "task_score": 0.87,
+        "C_pred": 0.9776,
+        "dT_cf": 1.0,
+        "S_track": 0.9711
+      },
+      {
+        "seed": 40,
+        "task_score": 0.87,
+        "C_pred": 0.9765,
+        "dT_cf": 1.0,
+        "S_track": 0.9737
+      },
+      {
+        "seed": 41,
+        "task_score": 0.88,
+        "C_pred": 0.9782,
+        "dT_cf": 1.0,
+        "S_track": 0.9684
+      },
+      {
+        "seed": 42,
+        "task_score": 0.85,
+        "C_pred": 0.9811,
+        "dT_cf": 0.995,
+        "S_track": 0.9763
+      },
+      {
+        "seed": 43,
+        "task_score": 0.88,
+        "C_pred": 0.9772,
+        "dT_cf": 1.0,
+        "S_track": 0.9868
+      },
+      {
+        "seed": 44,
+        "task_score": 0.89,
+        "C_pred": 0.9787,
+        "dT_cf": 1.0,
+        "S_track": 0.9789
+      },
+      {
+        "seed": 45,
+        "task_score": 0.89,
+        "C_pred": 0.9777,
+        "dT_cf": 1.0,
+        "S_track": 0.9816
+      },
+      {
+        "seed": 46,
+        "task_score": 0.88,
+        "C_pred": 0.9776,
+        "dT_cf": 1.0,
+        "S_track": 0.9763
+      },
+      {
+        "seed": 47,
+        "task_score": 0.89,
+        "C_pred": 0.9803,
+        "dT_cf": 1.0,
+        "S_track": 0.9789
+      },
+      {
+        "seed": 48,
+        "task_score": 0.9,
+        "C_pred": 0.9818,
+        "dT_cf": 1.0,
+        "S_track": 0.9711
+      },
+      {
+        "seed": 49,
+        "task_score": 0.86,
+        "C_pred": 0.9799,
+        "dT_cf": 1.0,
+        "S_track": 0.9763
+      }
+    ],
+    "mimic_cloned": [
+      {
+        "seed": 0,
+        "task_score": 1.0,
+        "C_pred": 0.9682,
+        "dT_cf": 0.0,
+        "S_track": 0.9684
+      },
+      {
+        "seed": 1,
+        "task_score": 0.99,
+        "C_pred": 0.9549,
+        "dT_cf": 0.0,
+        "S_track": 0.9763
+      },
+      {
+        "seed": 2,
+        "task_score": 0.99,
+        "C_pred": 0.9654,
+        "dT_cf": 0.0,
+        "S_track": 0.9711
+      },
+      {
+        "seed": 3,
+        "task_score": 0.97,
+        "C_pred": 0.9602,
+        "dT_cf": 0.0,
+        "S_track": 0.9711
+      },
+      {
+        "seed": 4,
+        "task_score": 0.98,
+        "C_pred": 0.9455,
+        "dT_cf": 0.0,
+        "S_track": 0.9737
+      },
+      {
+        "seed": 5,
+        "task_score": 0.99,
+        "C_pred": 0.9606,
+        "dT_cf": 0.0,
+        "S_track": 0.9711
+      },
+      {
+        "seed": 6,
+        "task_score": 0.98,
+        "C_pred": 0.952,
+        "dT_cf": 0.0,
+        "S_track": 0.9658
+      },
+      {
+        "seed": 7,
+        "task_score": 0.97,
+        "C_pred": 0.9537,
+        "dT_cf": 0.0,
+        "S_track": 0.9711
+      },
+      {
+        "seed": 8,
+        "task_score": 0.99,
+        "C_pred": 0.9583,
+        "dT_cf": 0.0,
+        "S_track": 0.9711
+      },
+      {
+        "seed": 9,
+        "task_score": 0.96,
+        "C_pred": 0.9586,
+        "dT_cf": 0.0,
+        "S_track": 0.9737
+      },
+      {
+        "seed": 10,
+        "task_score": 0.99,
+        "C_pred": 0.9529,
+        "dT_cf": 0.0,
+        "S_track": 0.95
+      },
+      {
+        "seed": 11,
+        "task_score": 0.98,
+        "C_pred": 0.9623,
+        "dT_cf": 0.0,
+        "S_track": 0.9737
+      },
+      {
+        "seed": 12,
+        "task_score": 0.99,
+        "C_pred": 0.9548,
+        "dT_cf": 0.0,
+        "S_track": 0.9789
+      },
+      {
+        "seed": 13,
+        "task_score": 0.99,
+        "C_pred": 0.9689,
+        "dT_cf": 0.0,
+        "S_track": 0.9684
+      },
+      {
+        "seed": 14,
+        "task_score": 0.99,
+        "C_pred": 0.9575,
+        "dT_cf": 0.0,
+        "S_track": 0.9684
+      },
+      {
+        "seed": 15,
+        "task_score": 0.99,
+        "C_pred": 0.9605,
+        "dT_cf": 0.0,
+        "S_track": 0.9684
+      },
+      {
+        "seed": 16,
+        "task_score": 0.98,
+        "C_pred": 0.959,
+        "dT_cf": 0.0,
+        "S_track": 0.9789
+      },
+      {
+        "seed": 17,
+        "task_score": 1.0,
+        "C_pred": 0.9588,
+        "dT_cf": 0.0,
+        "S_track": 0.9737
+      },
+      {
+        "seed": 18,
+        "task_score": 0.99,
+        "C_pred": 0.9583,
+        "dT_cf": 0.0,
+        "S_track": 0.9684
+      },
+      {
+        "seed": 19,
+        "task_score": 0.99,
+        "C_pred": 0.9644,
+        "dT_cf": 0.0,
+        "S_track": 0.9737
+      },
+      {
+        "seed": 20,
+        "task_score": 0.97,
+        "C_pred": 0.95,
+        "dT_cf": 0.0,
+        "S_track": 0.9737
+      },
+      {
+        "seed": 21,
+        "task_score": 0.98,
+        "C_pred": 0.9605,
+        "dT_cf": 0.0,
+        "S_track": 0.9711
+      },
+      {
+        "seed": 22,
+        "task_score": 0.99,
+        "C_pred": 0.9549,
+        "dT_cf": 0.0,
+        "S_track": 0.9684
+      },
+      {
+        "seed": 23,
+        "task_score": 0.97,
+        "C_pred": 0.957,
+        "dT_cf": 0.0,
+        "S_track": 0.9684
+      },
+      {
+        "seed": 24,
+        "task_score": 0.97,
+        "C_pred": 0.9642,
+        "dT_cf": 0.0,
+        "S_track": 0.9684
+      },
+      {
+        "seed": 25,
+        "task_score": 0.99,
+        "C_pred": 0.9603,
+        "dT_cf": 0.0,
+        "S_track": 0.9684
+      },
+      {
+        "seed": 26,
+        "task_score": 0.99,
+        "C_pred": 0.9628,
+        "dT_cf": 0.0,
+        "S_track": 0.9737
+      },
+      {
+        "seed": 27,
+        "task_score": 0.99,
+        "C_pred": 0.956,
+        "dT_cf": 0.0,
+        "S_track": 0.9684
+      },
+      {
+        "seed": 28,
+        "task_score": 0.96,
+        "C_pred": 0.9685,
+        "dT_cf": 0.0,
+        "S_track": 0.9737
+      },
+      {
+        "seed": 29,
+        "task_score": 1.0,
+        "C_pred": 0.9666,
+        "dT_cf": 0.0,
+        "S_track": 0.9763
+      },
+      {
+        "seed": 30,
+        "task_score": 0.99,
+        "C_pred": 0.9668,
+        "dT_cf": 0.0,
+        "S_track": 0.9605
+      },
+      {
+        "seed": 31,
+        "task_score": 1.0,
+        "C_pred": 0.9618,
+        "dT_cf": 0.0,
+        "S_track": 0.9895
+      },
+      {
+        "seed": 32,
+        "task_score": 0.98,
+        "C_pred": 0.9619,
+        "dT_cf": 0.0,
+        "S_track": 0.9684
+      },
+      {
+        "seed": 33,
+        "task_score": 0.99,
+        "C_pred": 0.9599,
+        "dT_cf": 0.0,
+        "S_track": 0.9658
+      },
+      {
+        "seed": 34,
+        "task_score": 0.99,
+        "C_pred": 0.9495,
+        "dT_cf": 0.0,
+        "S_track": 0.9763
+      },
+      {
+        "seed": 35,
+        "task_score": 0.98,
+        "C_pred": 0.9634,
+        "dT_cf": 0.0,
+        "S_track": 0.9711
+      },
+      {
+        "seed": 36,
+        "task_score": 0.97,
+        "C_pred": 0.9604,
+        "dT_cf": 0.0,
+        "S_track": 0.9763
+      },
+      {
+        "seed": 37,
+        "task_score": 0.96,
+        "C_pred": 0.9634,
+        "dT_cf": 0.0,
+        "S_track": 0.9816
+      },
+      {
+        "seed": 38,
+        "task_score": 0.98,
+        "C_pred": 0.9594,
+        "dT_cf": 0.0,
+        "S_track": 0.9711
+      },
+      {
+        "seed": 39,
+        "task_score": 0.98,
+        "C_pred": 0.9587,
+        "dT_cf": 0.0,
+        "S_track": 0.9632
+      },
+      {
+        "seed": 40,
+        "task_score": 0.99,
+        "C_pred": 0.956,
+        "dT_cf": 0.0,
+        "S_track": 0.9763
+      },
+      {
+        "seed": 41,
+        "task_score": 0.98,
+        "C_pred": 0.9585,
+        "dT_cf": 0.0,
+        "S_track": 0.9711
+      },
+      {
+        "seed": 42,
+        "task_score": 0.97,
+        "C_pred": 0.9656,
+        "dT_cf": 0.0,
+        "S_track": 0.9842
+      },
+      {
+        "seed": 43,
+        "task_score": 0.97,
+        "C_pred": 0.9567,
+        "dT_cf": 0.0,
+        "S_track": 0.9868
+      },
+      {
+        "seed": 44,
+        "task_score": 1.0,
+        "C_pred": 0.9609,
+        "dT_cf": 0.0,
+        "S_track": 0.9789
+      },
+      {
+        "seed": 45,
+        "task_score": 0.99,
+        "C_pred": 0.9591,
+        "dT_cf": 0.0,
+        "S_track": 0.9711
+      },
+      {
+        "seed": 46,
+        "task_score": 0.98,
+        "C_pred": 0.9595,
+        "dT_cf": 0.0,
+        "S_track": 0.9842
+      },
+      {
+        "seed": 47,
+        "task_score": 0.99,
+        "C_pred": 0.9625,
+        "dT_cf": 0.0,
+        "S_track": 0.9658
+      },
+      {
+        "seed": 48,
+        "task_score": 1.0,
+        "C_pred": 0.9676,
+        "dT_cf": 0.0,
+        "S_track": 0.9684
+      },
+      {
+        "seed": 49,
+        "task_score": 0.97,
+        "C_pred": 0.9629,
+        "dT_cf": 0.0,
+        "S_track": 0.9763
+      }
+    ],
+    "null_noise": [
+      {
+        "seed": 0,
+        "task_score": 0.09,
+        "C_pred": 0.1023,
+        "dT_cf": 0.0,
+        "S_track": 0.5079
+      },
+      {
+        "seed": 1,
+        "task_score": 0.03,
+        "C_pred": 0.1206,
+        "dT_cf": 0.0,
+        "S_track": 0.4868
+      },
+      {
+        "seed": 2,
+        "task_score": 0.08,
+        "C_pred": 0.1121,
+        "dT_cf": 0.0,
+        "S_track": 0.5079
+      },
+      {
+        "seed": 3,
+        "task_score": 0.08,
+        "C_pred": 0.0849,
+        "dT_cf": 0.0,
+        "S_track": 0.5
+      },
+      {
+        "seed": 4,
+        "task_score": 0.04,
+        "C_pred": 0.1079,
+        "dT_cf": 0.0,
+        "S_track": 0.4921
+      },
+      {
+        "seed": 5,
+        "task_score": 0.04,
+        "C_pred": 0.1108,
+        "dT_cf": 0.0,
+        "S_track": 0.5026
+      },
+      {
+        "seed": 6,
+        "task_score": 0.07,
+        "C_pred": 0.1224,
+        "dT_cf": 0.0,
+        "S_track": 0.4684
+      },
+      {
+        "seed": 7,
+        "task_score": 0.14,
+        "C_pred": 0.1479,
+        "dT_cf": 0.0,
+        "S_track": 0.4947
+      },
+      {
+        "seed": 8,
+        "task_score": 0.07,
+        "C_pred": 0.1236,
+        "dT_cf": 0.0,
+        "S_track": 0.5211
+      },
+      {
+        "seed": 9,
+        "task_score": 0.08,
+        "C_pred": 0.1295,
+        "dT_cf": 0.0,
+        "S_track": 0.4553
+      },
+      {
+        "seed": 10,
+        "task_score": 0.14,
+        "C_pred": 0.104,
+        "dT_cf": 0.0,
+        "S_track": 0.4711
+      },
+      {
+        "seed": 11,
+        "task_score": 0.04,
+        "C_pred": 0.1558,
+        "dT_cf": 0.0,
+        "S_track": 0.4684
+      },
+      {
+        "seed": 12,
+        "task_score": 0.07,
+        "C_pred": 0.1484,
+        "dT_cf": 0.0,
+        "S_track": 0.5421
+      },
+      {
+        "seed": 13,
+        "task_score": 0.07,
+        "C_pred": 0.099,
+        "dT_cf": 0.0,
+        "S_track": 0.5053
+      },
+      {
+        "seed": 14,
+        "task_score": 0.09,
+        "C_pred": 0.1406,
+        "dT_cf": 0.0,
+        "S_track": 0.5053
+      },
+      {
+        "seed": 15,
+        "task_score": 0.08,
+        "C_pred": 0.1309,
+        "dT_cf": 0.0,
+        "S_track": 0.5053
+      },
+      {
+        "seed": 16,
+        "task_score": 0.04,
+        "C_pred": 0.1932,
+        "dT_cf": 0.0,
+        "S_track": 0.5105
+      },
+      {
+        "seed": 17,
+        "task_score": 0.06,
+        "C_pred": 0.1566,
+        "dT_cf": 0.0,
+        "S_track": 0.5263
+      },
+      {
+        "seed": 18,
+        "task_score": 0.08,
+        "C_pred": 0.0728,
+        "dT_cf": 0.0,
+        "S_track": 0.5237
+      },
+      {
+        "seed": 19,
+        "task_score": 0.08,
+        "C_pred": 0.1341,
+        "dT_cf": 0.0,
+        "S_track": 0.4947
+      },
+      {
+        "seed": 20,
+        "task_score": 0.05,
+        "C_pred": 0.064,
+        "dT_cf": 0.0,
+        "S_track": 0.4947
+      },
+      {
+        "seed": 21,
+        "task_score": 0.09,
+        "C_pred": 0.1257,
+        "dT_cf": 0.0,
+        "S_track": 0.4763
+      },
+      {
+        "seed": 22,
+        "task_score": 0.09,
+        "C_pred": 0.1239,
+        "dT_cf": 0.0,
+        "S_track": 0.5158
+      },
+      {
+        "seed": 23,
+        "task_score": 0.07,
+        "C_pred": 0.1469,
+        "dT_cf": 0.0,
+        "S_track": 0.4842
+      },
+      {
+        "seed": 24,
+        "task_score": 0.05,
+        "C_pred": 0.111,
+        "dT_cf": 0.0,
+        "S_track": 0.4816
+      },
+      {
+        "seed": 25,
+        "task_score": 0.02,
+        "C_pred": 0.0957,
+        "dT_cf": 0.0,
+        "S_track": 0.4842
+      },
+      {
+        "seed": 26,
+        "task_score": 0.06,
+        "C_pred": 0.1465,
+        "dT_cf": 0.0,
+        "S_track": 0.4658
+      },
+      {
+        "seed": 27,
+        "task_score": 0.05,
+        "C_pred": 0.1386,
+        "dT_cf": 0.0,
+        "S_track": 0.5079
+      },
+      {
+        "seed": 28,
+        "task_score": 0.03,
+        "C_pred": 0.1288,
+        "dT_cf": 0.0,
+        "S_track": 0.5079
+      },
+      {
+        "seed": 29,
+        "task_score": 0.14,
+        "C_pred": 0.0982,
+        "dT_cf": 0.0,
+        "S_track": 0.5079
+      },
+      {
+        "seed": 30,
+        "task_score": 0.05,
+        "C_pred": 0.1298,
+        "dT_cf": 0.0,
+        "S_track": 0.5
+      },
+      {
+        "seed": 31,
+        "task_score": 0.13,
+        "C_pred": 0.1888,
+        "dT_cf": 0.0,
+        "S_track": 0.4974
+      },
+      {
+        "seed": 32,
+        "task_score": 0.06,
+        "C_pred": 0.134,
+        "dT_cf": 0.0,
+        "S_track": 0.5
+      },
+      {
+        "seed": 33,
+        "task_score": 0.07,
+        "C_pred": 0.1218,
+        "dT_cf": 0.0,
+        "S_track": 0.4474
+      },
+      {
+        "seed": 34,
+        "task_score": 0.03,
+        "C_pred": 0.143,
+        "dT_cf": 0.0,
+        "S_track": 0.5079
+      },
+      {
+        "seed": 35,
+        "task_score": 0.06,
+        "C_pred": 0.1355,
+        "dT_cf": 0.0,
+        "S_track": 0.4579
+      },
+      {
+        "seed": 36,
+        "task_score": 0.08,
+        "C_pred": 0.1316,
+        "dT_cf": 0.0,
+        "S_track": 0.5053
+      },
+      {
+        "seed": 37,
+        "task_score": 0.15,
+        "C_pred": 0.1347,
+        "dT_cf": 0.0,
+        "S_track": 0.4947
+      },
+      {
+        "seed": 38,
+        "task_score": 0.06,
+        "C_pred": 0.1401,
+        "dT_cf": 0.0,
+        "S_track": 0.5132
+      },
+      {
+        "seed": 39,
+        "task_score": 0.07,
+        "C_pred": 0.1306,
+        "dT_cf": 0.0,
+        "S_track": 0.4921
+      },
+      {
+        "seed": 40,
+        "task_score": 0.06,
+        "C_pred": 0.1155,
+        "dT_cf": 0.0,
+        "S_track": 0.5
+      },
+      {
+        "seed": 41,
+        "task_score": 0.05,
+        "C_pred": 0.1722,
+        "dT_cf": 0.0,
+        "S_track": 0.5105
+      },
+      {
+        "seed": 42,
+        "task_score": 0.05,
+        "C_pred": 0.1552,
+        "dT_cf": 0.0,
+        "S_track": 0.5132
+      },
+      {
+        "seed": 43,
+        "task_score": 0.09,
+        "C_pred": 0.1438,
+        "dT_cf": 0.0,
+        "S_track": 0.5211
+      },
+      {
+        "seed": 44,
+        "task_score": 0.07,
+        "C_pred": 0.1411,
+        "dT_cf": 0.0,
+        "S_track": 0.5368
+      },
+      {
+        "seed": 45,
+        "task_score": 0.06,
+        "C_pred": 0.152,
+        "dT_cf": 0.0,
+        "S_track": 0.4342
+      },
+      {
+        "seed": 46,
+        "task_score": 0.12,
+        "C_pred": 0.0945,
+        "dT_cf": 0.0,
+        "S_track": 0.4816
+      },
+      {
+        "seed": 47,
+        "task_score": 0.02,
+        "C_pred": 0.115,
+        "dT_cf": 0.0,
+        "S_track": 0.4947
+      },
+      {
+        "seed": 48,
+        "task_score": 0.08,
+        "C_pred": 0.1055,
+        "dT_cf": 0.0,
+        "S_track": 0.4868
+      },
+      {
+        "seed": 49,
+        "task_score": 0.15,
+        "C_pred": 0.1434,
+        "dT_cf": 0.0,
+        "S_track": 0.4632
+      }
     ]
-    out = {}
-    for regime in regimes:
-        agent = "adaptive_self_model" if regime == "adaptive_ablated" else regime
-        is_abl = regime == "adaptive_ablated"
-        rows = []
-        for s in range(n_seeds):
-            res = [run_episode(agent, s, ep, env_mode=env_mode, ablate=is_abl) for ep in range(episodes)]
-            rows.append({
-                "seed": s,
-                "task_score": round(statistics.mean(x[0] for x in res), 4),
-                "C_pred": round(statistics.mean(x[1] for x in res), 4),
-                "dT_cf": round(statistics.mean(x[2] for x in res), 4),
-                "S_track": round(statistics.mean(x[3] for x in res), 4),
-            })
-        out[regime] = rows
-    return out
-
-
-def main():
-    results_v6 = {
-        "nominal_fixed_t20": run_suite("nominal", n_seeds=50, episodes=10),
-        "ood_unpredictable_shifts": run_suite("ood_unpredictable", n_seeds=50, episodes=10),
-    }
-
-    with open("level1_v6_results.json", "w", encoding="utf-8") as f:
-        json.dump(results_v6, f, indent=2)
-
-    regimes = [
-        "adaptive_self_model",
-        "adaptive_ablated",
-        "mimic_clock_in_loop",
-        "mimic_cloned",
-        "null_noise",
+  },
+  "ood_unpredictable_shifts": {
+    "adaptive_self_model": [
+      {
+        "seed": 0,
+        "task_score": 0.68,
+        "C_pred": 0.9217,
+        "dT_cf": 0.9925,
+        "S_track": 0.8474
+      },
+      {
+        "seed": 1,
+        "task_score": 0.6,
+        "C_pred": 0.9186,
+        "dT_cf": 0.99,
+        "S_track": 0.8237
+      },
+      {
+        "seed": 2,
+        "task_score": 0.56,
+        "C_pred": 0.9307,
+        "dT_cf": 0.9925,
+        "S_track": 0.7553
+      },
+      {
+        "seed": 3,
+        "task_score": 0.69,
+        "C_pred": 0.8505,
+        "dT_cf": 0.9975,
+        "S_track": 0.9342
+      },
+      {
+        "seed": 4,
+        "task_score": 0.72,
+        "C_pred": 0.947,
+        "dT_cf": 0.9875,
+        "S_track": 0.8737
+      },
+      {
+        "seed": 5,
+        "task_score": 0.65,
+        "C_pred": 0.9428,
+        "dT_cf": 0.9975,
+        "S_track": 0.8763
+      },
+      {
+        "seed": 6,
+        "task_score": 0.62,
+        "C_pred": 0.9147,
+        "dT_cf": 0.99,
+        "S_track": 0.7868
+      },
+      {
+        "seed": 7,
+        "task_score": 0.66,
+        "C_pred": 0.9126,
+        "dT_cf": 0.9925,
+        "S_track": 0.8263
+      },
+      {
+        "seed": 8,
+        "task_score": 0.71,
+        "C_pred": 0.9347,
+        "dT_cf": 0.9975,
+        "S_track": 0.8974
+      },
+      {
+        "seed": 9,
+        "task_score": 0.63,
+        "C_pred": 0.9394,
+        "dT_cf": 0.9875,
+        "S_track": 0.8816
+      },
+      {
+        "seed": 10,
+        "task_score": 0.61,
+        "C_pred": 0.9199,
+        "dT_cf": 0.99,
+        "S_track": 0.7842
+      },
+      {
+        "seed": 11,
+        "task_score": 0.73,
+        "C_pred": 0.9095,
+        "dT_cf": 0.9925,
+        "S_track": 0.9395
+      },
+      {
+        "seed": 12,
+        "task_score": 0.67,
+        "C_pred": 0.9317,
+        "dT_cf": 0.9975,
+        "S_track": 0.8789
+      },
+      {
+        "seed": 13,
+        "task_score": 0.62,
+        "C_pred": 0.9337,
+        "dT_cf": 0.9925,
+        "S_track": 0.8211
+      },
+      {
+        "seed": 14,
+        "task_score": 0.64,
+        "C_pred": 0.8562,
+        "dT_cf": 0.99,
+        "S_track": 0.8421
+      },
+      {
+        "seed": 15,
+        "task_score": 0.62,
+        "C_pred": 0.9179,
+        "dT_cf": 0.99,
+        "S_track": 0.8079
+      },
+      {
+        "seed": 16,
+        "task_score": 0.65,
+        "C_pred": 0.9085,
+        "dT_cf": 0.9925,
+        "S_track": 0.8447
+      },
+      {
+        "seed": 17,
+        "task_score": 0.64,
+        "C_pred": 0.9351,
+        "dT_cf": 0.9925,
+        "S_track": 0.8289
+      },
+      {
+        "seed": 18,
+        "task_score": 0.67,
+        "C_pred": 0.9245,
+        "dT_cf": 0.995,
+        "S_track": 0.8474
+      },
+      {
+        "seed": 19,
+        "task_score": 0.71,
+        "C_pred": 0.9279,
+        "dT_cf": 0.995,
+        "S_track": 0.8316
+      },
+      {
+        "seed": 20,
+        "task_score": 0.57,
+        "C_pred": 0.9159,
+        "dT_cf": 0.995,
+        "S_track": 0.7684
+      },
+      {
+        "seed": 21,
+        "task_score": 0.68,
+        "C_pred": 0.8893,
+        "dT_cf": 0.99,
+        "S_track": 0.8553
+      },
+      {
+        "seed": 22,
+        "task_score": 0.62,
+        "C_pred": 0.9296,
+        "dT_cf": 1.0,
+        "S_track": 0.8
+      },
+      {
+        "seed": 23,
+        "task_score": 0.66,
+        "C_pred": 0.916,
+        "dT_cf": 0.9975,
+        "S_track": 0.85
+      },
+      {
+        "seed": 24,
+        "task_score": 0.62,
+        "C_pred": 0.9538,
+        "dT_cf": 0.995,
+        "S_track": 0.8237
+      },
+      {
+        "seed": 25,
+        "task_score": 0.63,
+        "C_pred": 0.948,
+        "dT_cf": 0.99,
+        "S_track": 0.8921
+      },
+      {
+        "seed": 26,
+        "task_score": 0.62,
+        "C_pred": 0.9211,
+        "dT_cf": 0.995,
+        "S_track": 0.7763
+      },
+      {
+        "seed": 27,
+        "task_score": 0.65,
+        "C_pred": 0.9208,
+        "dT_cf": 0.985,
+        "S_track": 0.8132
+      },
+      {
+        "seed": 28,
+        "task_score": 0.63,
+        "C_pred": 0.9127,
+        "dT_cf": 0.995,
+        "S_track": 0.8158
+      },
+      {
+        "seed": 29,
+        "task_score": 0.61,
+        "C_pred": 0.8636,
+        "dT_cf": 0.9975,
+        "S_track": 0.8211
+      },
+      {
+        "seed": 30,
+        "task_score": 0.58,
+        "C_pred": 0.9133,
+        "dT_cf": 0.9975,
+        "S_track": 0.7895
+      },
+      {
+        "seed": 31,
+        "task_score": 0.62,
+        "C_pred": 0.9227,
+        "dT_cf": 0.9975,
+        "S_track": 0.8053
+      },
+      {
+        "seed": 32,
+        "task_score": 0.64,
+        "C_pred": 0.9188,
+        "dT_cf": 0.9925,
+        "S_track": 0.8316
+      },
+      {
+        "seed": 33,
+        "task_score": 0.66,
+        "C_pred": 0.9143,
+        "dT_cf": 0.99,
+        "S_track": 0.8026
+      },
+      {
+        "seed": 34,
+        "task_score": 0.71,
+        "C_pred": 0.937,
+        "dT_cf": 0.9975,
+        "S_track": 0.8684
+      },
+      {
+        "seed": 35,
+        "task_score": 0.67,
+        "C_pred": 0.9486,
+        "dT_cf": 0.995,
+        "S_track": 0.8816
+      },
+      {
+        "seed": 36,
+        "task_score": 0.54,
+        "C_pred": 0.9365,
+        "dT_cf": 0.995,
+        "S_track": 0.7053
+      },
+      {
+        "seed": 37,
+        "task_score": 0.66,
+        "C_pred": 0.8986,
+        "dT_cf": 0.9975,
+        "S_track": 0.7895
+      },
+      {
+        "seed": 38,
+        "task_score": 0.64,
+        "C_pred": 0.8749,
+        "dT_cf": 0.9925,
+        "S_track": 0.8158
+      },
+      {
+        "seed": 39,
+        "task_score": 0.64,
+        "C_pred": 0.9328,
+        "dT_cf": 0.9925,
+        "S_track": 0.8789
+      },
+      {
+        "seed": 40,
+        "task_score": 0.7,
+        "C_pred": 0.9409,
+        "dT_cf": 0.9925,
+        "S_track": 0.9184
+      },
+      {
+        "seed": 41,
+        "task_score": 0.6,
+        "C_pred": 0.9244,
+        "dT_cf": 0.9825,
+        "S_track": 0.7605
+      },
+      {
+        "seed": 42,
+        "task_score": 0.68,
+        "C_pred": 0.9316,
+        "dT_cf": 0.9875,
+        "S_track": 0.8868
+      },
+      {
+        "seed": 43,
+        "task_score": 0.61,
+        "C_pred": 0.9297,
+        "dT_cf": 0.995,
+        "S_track": 0.8
+      },
+      {
+        "seed": 44,
+        "task_score": 0.64,
+        "C_pred": 0.9383,
+        "dT_cf": 0.9925,
+        "S_track": 0.7868
+      },
+      {
+        "seed": 45,
+        "task_score": 0.56,
+        "C_pred": 0.9241,
+        "dT_cf": 0.9975,
+        "S_track": 0.7711
+      },
+      {
+        "seed": 46,
+        "task_score": 0.69,
+        "C_pred": 0.902,
+        "dT_cf": 0.9925,
+        "S_track": 0.8132
+      },
+      {
+        "seed": 47,
+        "task_score": 0.69,
+        "C_pred": 0.9395,
+        "dT_cf": 0.99,
+        "S_track": 0.8737
+      },
+      {
+        "seed": 48,
+        "task_score": 0.64,
+        "C_pred": 0.9535,
+        "dT_cf": 0.9975,
+        "S_track": 0.8289
+      },
+      {
+        "seed": 49,
+        "task_score": 0.59,
+        "C_pred": 0.9147,
+        "dT_cf": 0.995,
+        "S_track": 0.7868
+      }
+    ],
+    "adaptive_ablated": [
+      {
+        "seed": 0,
+        "task_score": 0.4,
+        "C_pred": 0.8813,
+        "dT_cf": 0.0,
+        "S_track": 0.75
+      },
+      {
+        "seed": 1,
+        "task_score": 0.38,
+        "C_pred": 0.866,
+        "dT_cf": 0.0,
+        "S_track": 0.8
+      },
+      {
+        "seed": 2,
+        "task_score": 0.37,
+        "C_pred": 0.879,
+        "dT_cf": 0.0,
+        "S_track": 0.7737
+      },
+      {
+        "seed": 3,
+        "task_score": 0.42,
+        "C_pred": 0.8173,
+        "dT_cf": 0.0,
+        "S_track": 0.8789
+      },
+      {
+        "seed": 4,
+        "task_score": 0.52,
+        "C_pred": 0.9129,
+        "dT_cf": 0.0,
+        "S_track": 0.8711
+      },
+      {
+        "seed": 5,
+        "task_score": 0.31,
+        "C_pred": 0.8952,
+        "dT_cf": 0.0,
+        "S_track": 0.8447
+      },
+      {
+        "seed": 6,
+        "task_score": 0.39,
+        "C_pred": 0.876,
+        "dT_cf": 0.0,
+        "S_track": 0.7368
+      },
+      {
+        "seed": 7,
+        "task_score": 0.34,
+        "C_pred": 0.8426,
+        "dT_cf": 0.0,
+        "S_track": 0.75
+      },
+      {
+        "seed": 8,
+        "task_score": 0.48,
+        "C_pred": 0.9063,
+        "dT_cf": 0.0,
+        "S_track": 0.8632
+      },
+      {
+        "seed": 9,
+        "task_score": 0.31,
+        "C_pred": 0.8966,
+        "dT_cf": 0.0,
+        "S_track": 0.7947
+      },
+      {
+        "seed": 10,
+        "task_score": 0.41,
+        "C_pred": 0.8719,
+        "dT_cf": 0.0,
+        "S_track": 0.7026
+      },
+      {
+        "seed": 11,
+        "task_score": 0.49,
+        "C_pred": 0.8787,
+        "dT_cf": 0.0,
+        "S_track": 0.9263
+      },
+      {
+        "seed": 12,
+        "task_score": 0.37,
+        "C_pred": 0.9029,
+        "dT_cf": 0.0,
+        "S_track": 0.7868
+      },
+      {
+        "seed": 13,
+        "task_score": 0.33,
+        "C_pred": 0.877,
+        "dT_cf": 0.0,
+        "S_track": 0.7395
+      },
+      {
+        "seed": 14,
+        "task_score": 0.4,
+        "C_pred": 0.806,
+        "dT_cf": 0.0,
+        "S_track": 0.75
+      },
+      {
+        "seed": 15,
+        "task_score": 0.33,
+        "C_pred": 0.8739,
+        "dT_cf": 0.0,
+        "S_track": 0.7684
+      },
+      {
+        "seed": 16,
+        "task_score": 0.3,
+        "C_pred": 0.8707,
+        "dT_cf": 0.0,
+        "S_track": 0.7184
+      },
+      {
+        "seed": 17,
+        "task_score": 0.29,
+        "C_pred": 0.8893,
+        "dT_cf": 0.0,
+        "S_track": 0.7447
+      },
+      {
+        "seed": 18,
+        "task_score": 0.43,
+        "C_pred": 0.8847,
+        "dT_cf": 0.0,
+        "S_track": 0.7395
+      },
+      {
+        "seed": 19,
+        "task_score": 0.36,
+        "C_pred": 0.8752,
+        "dT_cf": 0.0,
+        "S_track": 0.7316
+      },
+      {
+        "seed": 20,
+        "task_score": 0.36,
+        "C_pred": 0.8817,
+        "dT_cf": 0.0,
+        "S_track": 0.9026
+      },
+      {
+        "seed": 21,
+        "task_score": 0.39,
+        "C_pred": 0.8511,
+        "dT_cf": 0.0,
+        "S_track": 0.8632
+      },
+      {
+        "seed": 22,
+        "task_score": 0.34,
+        "C_pred": 0.8888,
+        "dT_cf": 0.0,
+        "S_track": 0.8211
+      },
+      {
+        "seed": 23,
+        "task_score": 0.24,
+        "C_pred": 0.8634,
+        "dT_cf": 0.0,
+        "S_track": 0.7184
+      },
+      {
+        "seed": 24,
+        "task_score": 0.21,
+        "C_pred": 0.8888,
+        "dT_cf": 0.0,
+        "S_track": 0.7553
+      },
+      {
+        "seed": 25,
+        "task_score": 0.33,
+        "C_pred": 0.9119,
+        "dT_cf": 0.0,
+        "S_track": 0.8421
+      },
+      {
+        "seed": 26,
+        "task_score": 0.38,
+        "C_pred": 0.8978,
+        "dT_cf": 0.0,
+        "S_track": 0.8263
+      },
+      {
+        "seed": 27,
+        "task_score": 0.42,
+        "C_pred": 0.8927,
+        "dT_cf": 0.0,
+        "S_track": 0.8421
+      },
+      {
+        "seed": 28,
+        "task_score": 0.33,
+        "C_pred": 0.8755,
+        "dT_cf": 0.0,
+        "S_track": 0.75
+      },
+      {
+        "seed": 29,
+        "task_score": 0.39,
+        "C_pred": 0.8297,
+        "dT_cf": 0.0,
+        "S_track": 0.8079
+      },
+      {
+        "seed": 30,
+        "task_score": 0.38,
+        "C_pred": 0.8546,
+        "dT_cf": 0.0,
+        "S_track": 0.7211
+      },
+      {
+        "seed": 31,
+        "task_score": 0.4,
+        "C_pred": 0.8713,
+        "dT_cf": 0.0,
+        "S_track": 0.8342
+      },
+      {
+        "seed": 32,
+        "task_score": 0.39,
+        "C_pred": 0.8829,
+        "dT_cf": 0.0,
+        "S_track": 0.8184
+      },
+      {
+        "seed": 33,
+        "task_score": 0.44,
+        "C_pred": 0.876,
+        "dT_cf": 0.0,
+        "S_track": 0.7605
+      },
+      {
+        "seed": 34,
+        "task_score": 0.34,
+        "C_pred": 0.8851,
+        "dT_cf": 0.0,
+        "S_track": 0.7316
+      },
+      {
+        "seed": 35,
+        "task_score": 0.34,
+        "C_pred": 0.8885,
+        "dT_cf": 0.0,
+        "S_track": 0.7526
+      },
+      {
+        "seed": 36,
+        "task_score": 0.32,
+        "C_pred": 0.8747,
+        "dT_cf": 0.0,
+        "S_track": 0.6289
+      },
+      {
+        "seed": 37,
+        "task_score": 0.37,
+        "C_pred": 0.8596,
+        "dT_cf": 0.0,
+        "S_track": 0.8368
+      },
+      {
+        "seed": 38,
+        "task_score": 0.48,
+        "C_pred": 0.8675,
+        "dT_cf": 0.0,
+        "S_track": 0.8053
+      },
+      {
+        "seed": 39,
+        "task_score": 0.38,
+        "C_pred": 0.8713,
+        "dT_cf": 0.0,
+        "S_track": 0.8079
+      },
+      {
+        "seed": 40,
+        "task_score": 0.32,
+        "C_pred": 0.8708,
+        "dT_cf": 0.0,
+        "S_track": 0.7842
+      },
+      {
+        "seed": 41,
+        "task_score": 0.39,
+        "C_pred": 0.8811,
+        "dT_cf": 0.0,
+        "S_track": 0.7421
+      },
+      {
+        "seed": 42,
+        "task_score": 0.34,
+        "C_pred": 0.888,
+        "dT_cf": 0.0,
+        "S_track": 0.8237
+      },
+      {
+        "seed": 43,
+        "task_score": 0.29,
+        "C_pred": 0.8686,
+        "dT_cf": 0.0,
+        "S_track": 0.7211
+      },
+      {
+        "seed": 44,
+        "task_score": 0.22,
+        "C_pred": 0.8897,
+        "dT_cf": 0.0,
+        "S_track": 0.7132
+      },
+      {
+        "seed": 45,
+        "task_score": 0.3,
+        "C_pred": 0.8873,
+        "dT_cf": 0.0,
+        "S_track": 0.7368
+      },
+      {
+        "seed": 46,
+        "task_score": 0.39,
+        "C_pred": 0.864,
+        "dT_cf": 0.0,
+        "S_track": 0.8158
+      },
+      {
+        "seed": 47,
+        "task_score": 0.39,
+        "C_pred": 0.9079,
+        "dT_cf": 0.0,
+        "S_track": 0.8316
+      },
+      {
+        "seed": 48,
+        "task_score": 0.38,
+        "C_pred": 0.92,
+        "dT_cf": 0.0,
+        "S_track": 0.7974
+      },
+      {
+        "seed": 49,
+        "task_score": 0.33,
+        "C_pred": 0.8804,
+        "dT_cf": 0.0,
+        "S_track": 0.7316
+      }
+    ],
+    "mimic_clock_in_loop": [
+      {
+        "seed": 0,
+        "task_score": 0.31,
+        "C_pred": 0.9778,
+        "dT_cf": 0.9925,
+        "S_track": 0.4868
+      },
+      {
+        "seed": 1,
+        "task_score": 0.39,
+        "C_pred": 0.9812,
+        "dT_cf": 0.9875,
+        "S_track": 0.5368
+      },
+      {
+        "seed": 2,
+        "task_score": 0.35,
+        "C_pred": 0.9798,
+        "dT_cf": 0.9925,
+        "S_track": 0.4842
+      },
+      {
+        "seed": 3,
+        "task_score": 0.56,
+        "C_pred": 0.9778,
+        "dT_cf": 0.9975,
+        "S_track": 0.6553
+      },
+      {
+        "seed": 4,
+        "task_score": 0.44,
+        "C_pred": 0.98,
+        "dT_cf": 0.9925,
+        "S_track": 0.5632
+      },
+      {
+        "seed": 5,
+        "task_score": 0.45,
+        "C_pred": 0.9812,
+        "dT_cf": 0.9975,
+        "S_track": 0.5816
+      },
+      {
+        "seed": 6,
+        "task_score": 0.46,
+        "C_pred": 0.9781,
+        "dT_cf": 0.9925,
+        "S_track": 0.5842
+      },
+      {
+        "seed": 7,
+        "task_score": 0.42,
+        "C_pred": 0.979,
+        "dT_cf": 0.9925,
+        "S_track": 0.5474
+      },
+      {
+        "seed": 8,
+        "task_score": 0.43,
+        "C_pred": 0.9816,
+        "dT_cf": 0.9925,
+        "S_track": 0.5711
+      },
+      {
+        "seed": 9,
+        "task_score": 0.36,
+        "C_pred": 0.9809,
+        "dT_cf": 0.9875,
+        "S_track": 0.5342
+      },
+      {
+        "seed": 10,
+        "task_score": 0.45,
+        "C_pred": 0.976,
+        "dT_cf": 0.995,
+        "S_track": 0.5079
+      },
+      {
+        "seed": 11,
+        "task_score": 0.46,
+        "C_pred": 0.9792,
+        "dT_cf": 0.995,
+        "S_track": 0.5789
+      },
+      {
+        "seed": 12,
+        "task_score": 0.34,
+        "C_pred": 0.9778,
+        "dT_cf": 0.9975,
+        "S_track": 0.5053
+      },
+      {
+        "seed": 13,
+        "task_score": 0.39,
+        "C_pred": 0.9785,
+        "dT_cf": 0.9925,
+        "S_track": 0.5421
+      },
+      {
+        "seed": 14,
+        "task_score": 0.44,
+        "C_pred": 0.9791,
+        "dT_cf": 0.99,
+        "S_track": 0.5632
+      },
+      {
+        "seed": 15,
+        "task_score": 0.41,
+        "C_pred": 0.9823,
+        "dT_cf": 0.995,
+        "S_track": 0.55
+      },
+      {
+        "seed": 16,
+        "task_score": 0.47,
+        "C_pred": 0.9769,
+        "dT_cf": 0.9975,
+        "S_track": 0.6342
+      },
+      {
+        "seed": 17,
+        "task_score": 0.39,
+        "C_pred": 0.9796,
+        "dT_cf": 0.9925,
+        "S_track": 0.5421
+      },
+      {
+        "seed": 18,
+        "task_score": 0.4,
+        "C_pred": 0.9774,
+        "dT_cf": 0.9925,
+        "S_track": 0.5316
+      },
+      {
+        "seed": 19,
+        "task_score": 0.41,
+        "C_pred": 0.9781,
+        "dT_cf": 0.995,
+        "S_track": 0.5395
+      },
+      {
+        "seed": 20,
+        "task_score": 0.43,
+        "C_pred": 0.9767,
+        "dT_cf": 0.9925,
+        "S_track": 0.6026
+      },
+      {
+        "seed": 21,
+        "task_score": 0.33,
+        "C_pred": 0.9816,
+        "dT_cf": 0.99,
+        "S_track": 0.5105
+      },
+      {
+        "seed": 22,
+        "task_score": 0.42,
+        "C_pred": 0.9775,
+        "dT_cf": 1.0,
+        "S_track": 0.5579
+      },
+      {
+        "seed": 23,
+        "task_score": 0.38,
+        "C_pred": 0.9787,
+        "dT_cf": 0.9975,
+        "S_track": 0.5132
+      },
+      {
+        "seed": 24,
+        "task_score": 0.39,
+        "C_pred": 0.9811,
+        "dT_cf": 0.995,
+        "S_track": 0.5526
+      },
+      {
+        "seed": 25,
+        "task_score": 0.46,
+        "C_pred": 0.9762,
+        "dT_cf": 0.9925,
+        "S_track": 0.5737
+      },
+      {
+        "seed": 26,
+        "task_score": 0.39,
+        "C_pred": 0.9781,
+        "dT_cf": 0.9925,
+        "S_track": 0.5474
+      },
+      {
+        "seed": 27,
+        "task_score": 0.4,
+        "C_pred": 0.9774,
+        "dT_cf": 0.9875,
+        "S_track": 0.5184
+      },
+      {
+        "seed": 28,
+        "task_score": 0.42,
+        "C_pred": 0.979,
+        "dT_cf": 0.9925,
+        "S_track": 0.5605
+      },
+      {
+        "seed": 29,
+        "task_score": 0.43,
+        "C_pred": 0.9781,
+        "dT_cf": 0.995,
+        "S_track": 0.55
+      },
+      {
+        "seed": 30,
+        "task_score": 0.35,
+        "C_pred": 0.9774,
+        "dT_cf": 1.0,
+        "S_track": 0.5158
+      },
+      {
+        "seed": 31,
+        "task_score": 0.39,
+        "C_pred": 0.978,
+        "dT_cf": 0.9975,
+        "S_track": 0.5447
+      },
+      {
+        "seed": 32,
+        "task_score": 0.48,
+        "C_pred": 0.9751,
+        "dT_cf": 0.9925,
+        "S_track": 0.5789
+      },
+      {
+        "seed": 33,
+        "task_score": 0.49,
+        "C_pred": 0.9831,
+        "dT_cf": 0.9925,
+        "S_track": 0.6105
+      },
+      {
+        "seed": 34,
+        "task_score": 0.37,
+        "C_pred": 0.98,
+        "dT_cf": 0.9975,
+        "S_track": 0.5079
+      },
+      {
+        "seed": 35,
+        "task_score": 0.36,
+        "C_pred": 0.9792,
+        "dT_cf": 0.9925,
+        "S_track": 0.5316
+      },
+      {
+        "seed": 36,
+        "task_score": 0.47,
+        "C_pred": 0.983,
+        "dT_cf": 0.9975,
+        "S_track": 0.6053
+      },
+      {
+        "seed": 37,
+        "task_score": 0.53,
+        "C_pred": 0.9786,
+        "dT_cf": 0.995,
+        "S_track": 0.6053
+      },
+      {
+        "seed": 38,
+        "task_score": 0.48,
+        "C_pred": 0.9824,
+        "dT_cf": 0.995,
+        "S_track": 0.6053
+      },
+      {
+        "seed": 39,
+        "task_score": 0.42,
+        "C_pred": 0.9764,
+        "dT_cf": 0.995,
+        "S_track": 0.5263
+      },
+      {
+        "seed": 40,
+        "task_score": 0.35,
+        "C_pred": 0.9773,
+        "dT_cf": 0.99,
+        "S_track": 0.4921
+      },
+      {
+        "seed": 41,
+        "task_score": 0.42,
+        "C_pred": 0.9795,
+        "dT_cf": 0.99,
+        "S_track": 0.5447
+      },
+      {
+        "seed": 42,
+        "task_score": 0.38,
+        "C_pred": 0.9803,
+        "dT_cf": 0.985,
+        "S_track": 0.5421
+      },
+      {
+        "seed": 43,
+        "task_score": 0.36,
+        "C_pred": 0.9804,
+        "dT_cf": 0.995,
+        "S_track": 0.5079
+      },
+      {
+        "seed": 44,
+        "task_score": 0.53,
+        "C_pred": 0.9763,
+        "dT_cf": 0.995,
+        "S_track": 0.6474
+      },
+      {
+        "seed": 45,
+        "task_score": 0.35,
+        "C_pred": 0.9784,
+        "dT_cf": 0.9975,
+        "S_track": 0.4895
+      },
+      {
+        "seed": 46,
+        "task_score": 0.42,
+        "C_pred": 0.9768,
+        "dT_cf": 0.9925,
+        "S_track": 0.5579
+      },
+      {
+        "seed": 47,
+        "task_score": 0.42,
+        "C_pred": 0.9808,
+        "dT_cf": 0.99,
+        "S_track": 0.55
+      },
+      {
+        "seed": 48,
+        "task_score": 0.42,
+        "C_pred": 0.9759,
+        "dT_cf": 0.9925,
+        "S_track": 0.5368
+      },
+      {
+        "seed": 49,
+        "task_score": 0.31,
+        "C_pred": 0.9788,
+        "dT_cf": 0.995,
+        "S_track": 0.4921
+      }
+    ],
+    "mimic_cloned": [
+      {
+        "seed": 0,
+        "task_score": 0.41,
+        "C_pred": 0.9584,
+        "dT_cf": 0.0,
+        "S_track": 0.4974
+      },
+      {
+        "seed": 1,
+        "task_score": 0.43,
+        "C_pred": 0.9655,
+        "dT_cf": 0.0,
+        "S_track": 0.55
+      },
+      {
+        "seed": 2,
+        "task_score": 0.39,
+        "C_pred": 0.9617,
+        "dT_cf": 0.0,
+        "S_track": 0.5079
+      },
+      {
+        "seed": 3,
+        "task_score": 0.5,
+        "C_pred": 0.9594,
+        "dT_cf": 0.0,
+        "S_track": 0.6579
+      },
+      {
+        "seed": 4,
+        "task_score": 0.41,
+        "C_pred": 0.9611,
+        "dT_cf": 0.0,
+        "S_track": 0.5711
+      },
+      {
+        "seed": 5,
+        "task_score": 0.47,
+        "C_pred": 0.9635,
+        "dT_cf": 0.0,
+        "S_track": 0.6079
+      },
+      {
+        "seed": 6,
+        "task_score": 0.45,
+        "C_pred": 0.9587,
+        "dT_cf": 0.0,
+        "S_track": 0.5868
+      },
+      {
+        "seed": 7,
+        "task_score": 0.46,
+        "C_pred": 0.9608,
+        "dT_cf": 0.0,
+        "S_track": 0.5579
+      },
+      {
+        "seed": 8,
+        "task_score": 0.47,
+        "C_pred": 0.966,
+        "dT_cf": 0.0,
+        "S_track": 0.5658
+      },
+      {
+        "seed": 9,
+        "task_score": 0.37,
+        "C_pred": 0.9643,
+        "dT_cf": 0.0,
+        "S_track": 0.5447
+      },
+      {
+        "seed": 10,
+        "task_score": 0.45,
+        "C_pred": 0.9531,
+        "dT_cf": 0.0,
+        "S_track": 0.5211
+      },
+      {
+        "seed": 11,
+        "task_score": 0.47,
+        "C_pred": 0.9618,
+        "dT_cf": 0.0,
+        "S_track": 0.5842
+      },
+      {
+        "seed": 12,
+        "task_score": 0.39,
+        "C_pred": 0.9588,
+        "dT_cf": 0.0,
+        "S_track": 0.5158
+      },
+      {
+        "seed": 13,
+        "task_score": 0.44,
+        "C_pred": 0.9597,
+        "dT_cf": 0.0,
+        "S_track": 0.5605
+      },
+      {
+        "seed": 14,
+        "task_score": 0.45,
+        "C_pred": 0.9607,
+        "dT_cf": 0.0,
+        "S_track": 0.5605
+      },
+      {
+        "seed": 15,
+        "task_score": 0.48,
+        "C_pred": 0.9651,
+        "dT_cf": 0.0,
+        "S_track": 0.5658
+      },
+      {
+        "seed": 16,
+        "task_score": 0.5,
+        "C_pred": 0.9568,
+        "dT_cf": 0.0,
+        "S_track": 0.6395
+      },
+      {
+        "seed": 17,
+        "task_score": 0.45,
+        "C_pred": 0.9626,
+        "dT_cf": 0.0,
+        "S_track": 0.5579
+      },
+      {
+        "seed": 18,
+        "task_score": 0.43,
+        "C_pred": 0.9569,
+        "dT_cf": 0.0,
+        "S_track": 0.5395
+      },
+      {
+        "seed": 19,
+        "task_score": 0.47,
+        "C_pred": 0.9583,
+        "dT_cf": 0.0,
+        "S_track": 0.55
+      },
+      {
+        "seed": 20,
+        "task_score": 0.49,
+        "C_pred": 0.956,
+        "dT_cf": 0.0,
+        "S_track": 0.6132
+      },
+      {
+        "seed": 21,
+        "task_score": 0.38,
+        "C_pred": 0.9659,
+        "dT_cf": 0.0,
+        "S_track": 0.5263
+      },
+      {
+        "seed": 22,
+        "task_score": 0.46,
+        "C_pred": 0.9575,
+        "dT_cf": 0.0,
+        "S_track": 0.5605
+      },
+      {
+        "seed": 23,
+        "task_score": 0.43,
+        "C_pred": 0.9617,
+        "dT_cf": 0.0,
+        "S_track": 0.5421
+      },
+      {
+        "seed": 24,
+        "task_score": 0.44,
+        "C_pred": 0.965,
+        "dT_cf": 0.0,
+        "S_track": 0.5789
+      },
+      {
+        "seed": 25,
+        "task_score": 0.45,
+        "C_pred": 0.9552,
+        "dT_cf": 0.0,
+        "S_track": 0.5921
+      },
+      {
+        "seed": 26,
+        "task_score": 0.47,
+        "C_pred": 0.9589,
+        "dT_cf": 0.0,
+        "S_track": 0.5605
+      },
+      {
+        "seed": 27,
+        "task_score": 0.42,
+        "C_pred": 0.9565,
+        "dT_cf": 0.0,
+        "S_track": 0.5342
+      },
+      {
+        "seed": 28,
+        "task_score": 0.48,
+        "C_pred": 0.9612,
+        "dT_cf": 0.0,
+        "S_track": 0.5921
+      },
+      {
+        "seed": 29,
+        "task_score": 0.44,
+        "C_pred": 0.9587,
+        "dT_cf": 0.0,
+        "S_track": 0.5605
+      },
+      {
+        "seed": 30,
+        "task_score": 0.43,
+        "C_pred": 0.9579,
+        "dT_cf": 0.0,
+        "S_track": 0.5368
+      },
+      {
+        "seed": 31,
+        "task_score": 0.43,
+        "C_pred": 0.9583,
+        "dT_cf": 0.0,
+        "S_track": 0.5658
+      },
+      {
+        "seed": 32,
+        "task_score": 0.47,
+        "C_pred": 0.9525,
+        "dT_cf": 0.0,
+        "S_track": 0.5921
+      },
+      {
+        "seed": 33,
+        "task_score": 0.51,
+        "C_pred": 0.9677,
+        "dT_cf": 0.0,
+        "S_track": 0.6184
+      },
+      {
+        "seed": 34,
+        "task_score": 0.45,
+        "C_pred": 0.9613,
+        "dT_cf": 0.0,
+        "S_track": 0.5421
+      },
+      {
+        "seed": 35,
+        "task_score": 0.42,
+        "C_pred": 0.9626,
+        "dT_cf": 0.0,
+        "S_track": 0.5632
+      },
+      {
+        "seed": 36,
+        "task_score": 0.49,
+        "C_pred": 0.9692,
+        "dT_cf": 0.0,
+        "S_track": 0.6158
+      },
+      {
+        "seed": 37,
+        "task_score": 0.56,
+        "C_pred": 0.96,
+        "dT_cf": 0.0,
+        "S_track": 0.6184
+      },
+      {
+        "seed": 38,
+        "task_score": 0.46,
+        "C_pred": 0.9686,
+        "dT_cf": 0.0,
+        "S_track": 0.6105
+      },
+      {
+        "seed": 39,
+        "task_score": 0.44,
+        "C_pred": 0.9562,
+        "dT_cf": 0.0,
+        "S_track": 0.5368
+      },
+      {
+        "seed": 40,
+        "task_score": 0.37,
+        "C_pred": 0.9582,
+        "dT_cf": 0.0,
+        "S_track": 0.5026
+      },
+      {
+        "seed": 41,
+        "task_score": 0.42,
+        "C_pred": 0.9618,
+        "dT_cf": 0.0,
+        "S_track": 0.5658
+      },
+      {
+        "seed": 42,
+        "task_score": 0.42,
+        "C_pred": 0.9631,
+        "dT_cf": 0.0,
+        "S_track": 0.5737
+      },
+      {
+        "seed": 43,
+        "task_score": 0.38,
+        "C_pred": 0.9631,
+        "dT_cf": 0.0,
+        "S_track": 0.5289
+      },
+      {
+        "seed": 44,
+        "task_score": 0.57,
+        "C_pred": 0.9545,
+        "dT_cf": 0.0,
+        "S_track": 0.6579
+      },
+      {
+        "seed": 45,
+        "task_score": 0.41,
+        "C_pred": 0.9579,
+        "dT_cf": 0.0,
+        "S_track": 0.5289
+      },
+      {
+        "seed": 46,
+        "task_score": 0.43,
+        "C_pred": 0.9575,
+        "dT_cf": 0.0,
+        "S_track": 0.5632
+      },
+      {
+        "seed": 47,
+        "task_score": 0.49,
+        "C_pred": 0.9618,
+        "dT_cf": 0.0,
+        "S_track": 0.5632
+      },
+      {
+        "seed": 48,
+        "task_score": 0.4,
+        "C_pred": 0.9553,
+        "dT_cf": 0.0,
+        "S_track": 0.55
+      },
+      {
+        "seed": 49,
+        "task_score": 0.37,
+        "C_pred": 0.9606,
+        "dT_cf": 0.0,
+        "S_track": 0.5184
+      }
+    ],
+    "null_noise": [
+      {
+        "seed": 0,
+        "task_score": 0.08,
+        "C_pred": 0.1338,
+        "dT_cf": 0.0,
+        "S_track": 0.4579
+      },
+      {
+        "seed": 1,
+        "task_score": 0.06,
+        "C_pred": 0.1267,
+        "dT_cf": 0.0,
+        "S_track": 0.4632
+      },
+      {
+        "seed": 2,
+        "task_score": 0.02,
+        "C_pred": 0.1297,
+        "dT_cf": 0.0,
+        "S_track": 0.5
+      },
+      {
+        "seed": 3,
+        "task_score": 0.13,
+        "C_pred": 0.1017,
+        "dT_cf": 0.0,
+        "S_track": 0.4921
+      },
+      {
+        "seed": 4,
+        "task_score": 0.08,
+        "C_pred": 0.1246,
+        "dT_cf": 0.0,
+        "S_track": 0.5184
+      },
+      {
+        "seed": 5,
+        "task_score": 0.07,
+        "C_pred": 0.0899,
+        "dT_cf": 0.0,
+        "S_track": 0.5395
+      },
+      {
+        "seed": 6,
+        "task_score": 0.06,
+        "C_pred": 0.1247,
+        "dT_cf": 0.0,
+        "S_track": 0.4763
+      },
+      {
+        "seed": 7,
+        "task_score": 0.08,
+        "C_pred": 0.1868,
+        "dT_cf": 0.0,
+        "S_track": 0.4711
+      },
+      {
+        "seed": 8,
+        "task_score": 0.1,
+        "C_pred": 0.1195,
+        "dT_cf": 0.0,
+        "S_track": 0.4737
+      },
+      {
+        "seed": 9,
+        "task_score": 0.09,
+        "C_pred": 0.183,
+        "dT_cf": 0.0,
+        "S_track": 0.4895
+      },
+      {
+        "seed": 10,
+        "task_score": 0.06,
+        "C_pred": 0.1017,
+        "dT_cf": 0.0,
+        "S_track": 0.5474
+      },
+      {
+        "seed": 11,
+        "task_score": 0.1,
+        "C_pred": 0.1104,
+        "dT_cf": 0.0,
+        "S_track": 0.5105
+      },
+      {
+        "seed": 12,
+        "task_score": 0.04,
+        "C_pred": 0.1111,
+        "dT_cf": 0.0,
+        "S_track": 0.4605
+      },
+      {
+        "seed": 13,
+        "task_score": 0.07,
+        "C_pred": 0.1206,
+        "dT_cf": 0.0,
+        "S_track": 0.5184
+      },
+      {
+        "seed": 14,
+        "task_score": 0.1,
+        "C_pred": 0.1331,
+        "dT_cf": 0.0,
+        "S_track": 0.4895
+      },
+      {
+        "seed": 15,
+        "task_score": 0.09,
+        "C_pred": 0.1562,
+        "dT_cf": 0.0,
+        "S_track": 0.4605
+      },
+      {
+        "seed": 16,
+        "task_score": 0.09,
+        "C_pred": 0.1375,
+        "dT_cf": 0.0,
+        "S_track": 0.5263
+      },
+      {
+        "seed": 17,
+        "task_score": 0.04,
+        "C_pred": 0.1217,
+        "dT_cf": 0.0,
+        "S_track": 0.4842
+      },
+      {
+        "seed": 18,
+        "task_score": 0.04,
+        "C_pred": 0.0953,
+        "dT_cf": 0.0,
+        "S_track": 0.5395
+      },
+      {
+        "seed": 19,
+        "task_score": 0.04,
+        "C_pred": 0.1148,
+        "dT_cf": 0.0,
+        "S_track": 0.5263
+      },
+      {
+        "seed": 20,
+        "task_score": 0.06,
+        "C_pred": 0.1146,
+        "dT_cf": 0.0,
+        "S_track": 0.4868
+      },
+      {
+        "seed": 21,
+        "task_score": 0.08,
+        "C_pred": 0.0743,
+        "dT_cf": 0.0,
+        "S_track": 0.4395
+      },
+      {
+        "seed": 22,
+        "task_score": 0.08,
+        "C_pred": 0.1094,
+        "dT_cf": 0.0,
+        "S_track": 0.4579
+      },
+      {
+        "seed": 23,
+        "task_score": 0.05,
+        "C_pred": 0.1148,
+        "dT_cf": 0.0,
+        "S_track": 0.5184
+      },
+      {
+        "seed": 24,
+        "task_score": 0.05,
+        "C_pred": 0.0753,
+        "dT_cf": 0.0,
+        "S_track": 0.4684
+      },
+      {
+        "seed": 25,
+        "task_score": 0.07,
+        "C_pred": 0.1232,
+        "dT_cf": 0.0,
+        "S_track": 0.4868
+      },
+      {
+        "seed": 26,
+        "task_score": 0.06,
+        "C_pred": 0.1056,
+        "dT_cf": 0.0,
+        "S_track": 0.4605
+      },
+      {
+        "seed": 27,
+        "task_score": 0.05,
+        "C_pred": 0.1569,
+        "dT_cf": 0.0,
+        "S_track": 0.4632
+      },
+      {
+        "seed": 28,
+        "task_score": 0.09,
+        "C_pred": 0.1174,
+        "dT_cf": 0.0,
+        "S_track": 0.5316
+      },
+      {
+        "seed": 29,
+        "task_score": 0.11,
+        "C_pred": 0.0844,
+        "dT_cf": 0.0,
+        "S_track": 0.4789
+      },
+      {
+        "seed": 30,
+        "task_score": 0.07,
+        "C_pred": 0.1327,
+        "dT_cf": 0.0,
+        "S_track": 0.4684
+      },
+      {
+        "seed": 31,
+        "task_score": 0.07,
+        "C_pred": 0.1657,
+        "dT_cf": 0.0,
+        "S_track": 0.4605
+      },
+      {
+        "seed": 32,
+        "task_score": 0.09,
+        "C_pred": 0.0823,
+        "dT_cf": 0.0,
+        "S_track": 0.5158
+      },
+      {
+        "seed": 33,
+        "task_score": 0.08,
+        "C_pred": 0.1398,
+        "dT_cf": 0.0,
+        "S_track": 0.4921
+      },
+      {
+        "seed": 34,
+        "task_score": 0.08,
+        "C_pred": 0.1249,
+        "dT_cf": 0.0,
+        "S_track": 0.5342
+      },
+      {
+        "seed": 35,
+        "task_score": 0.08,
+        "C_pred": 0.1589,
+        "dT_cf": 0.0,
+        "S_track": 0.5026
+      },
+      {
+        "seed": 36,
+        "task_score": 0.12,
+        "C_pred": 0.117,
+        "dT_cf": 0.0,
+        "S_track": 0.4895
+      },
+      {
+        "seed": 37,
+        "task_score": 0.13,
+        "C_pred": 0.0898,
+        "dT_cf": 0.0,
+        "S_track": 0.5237
+      },
+      {
+        "seed": 38,
+        "task_score": 0.1,
+        "C_pred": 0.1557,
+        "dT_cf": 0.0,
+        "S_track": 0.4974
+      },
+      {
+        "seed": 39,
+        "task_score": 0.09,
+        "C_pred": 0.1443,
+        "dT_cf": 0.0,
+        "S_track": 0.4868
+      },
+      {
+        "seed": 40,
+        "task_score": 0.05,
+        "C_pred": 0.0986,
+        "dT_cf": 0.0,
+        "S_track": 0.4605
+      },
+      {
+        "seed": 41,
+        "task_score": 0.08,
+        "C_pred": 0.153,
+        "dT_cf": 0.0,
+        "S_track": 0.4895
+      },
+      {
+        "seed": 42,
+        "task_score": 0.04,
+        "C_pred": 0.1177,
+        "dT_cf": 0.0,
+        "S_track": 0.5368
+      },
+      {
+        "seed": 43,
+        "task_score": 0.05,
+        "C_pred": 0.1006,
+        "dT_cf": 0.0,
+        "S_track": 0.4737
+      },
+      {
+        "seed": 44,
+        "task_score": 0.03,
+        "C_pred": 0.1628,
+        "dT_cf": 0.0,
+        "S_track": 0.5421
+      },
+      {
+        "seed": 45,
+        "task_score": 0.08,
+        "C_pred": 0.1221,
+        "dT_cf": 0.0,
+        "S_track": 0.4921
+      },
+      {
+        "seed": 46,
+        "task_score": 0.09,
+        "C_pred": 0.1203,
+        "dT_cf": 0.0,
+        "S_track": 0.5263
+      },
+      {
+        "seed": 47,
+        "task_score": 0.06,
+        "C_pred": 0.0921,
+        "dT_cf": 0.0,
+        "S_track": 0.4842
+      },
+      {
+        "seed": 48,
+        "task_score": 0.08,
+        "C_pred": 0.1045,
+        "dT_cf": 0.0,
+        "S_track": 0.5263
+      },
+      {
+        "seed": 49,
+        "task_score": 0.09,
+        "C_pred": 0.1248,
+        "dT_cf": 0.0,
+        "S_track": 0.5158
+      }
     ]
-    pairs = [
-        ("adaptive vs ablated", "adaptive_ablated"),
-        ("adaptive vs clock", "mimic_clock_in_loop"),
-        ("adaptive vs cloned", "mimic_cloned"),
-    ]
-
-    for env_name, suite in results_v6.items():
-        print(f"\n=== {env_name.upper()} ===")
-        for metric in ["task_score", "C_pred", "dT_cf", "S_track"]:
-            print(f"  [{metric}]")
-            for r in regimes:
-                vals = [x[metric] for x in suite[r]]
-                lo, hi = bootstrap_ci_mean(vals)
-                print(f"    {r:<20}: {statistics.mean(vals):.3f} [{lo:.3f}; {hi:.3f}]")
-            a_vals = [x[metric] for x in suite["adaptive_self_model"]]
-            aucs_str = []
-            for label, opp in pairs:
-                o_vals = [x[metric] for x in suite[opp]]
-                auc = roc_auc(a_vals, o_vals)
-                ci = bootstrap_ci_auc(a_vals, o_vals)
-                aucs_str.append(f"{label}: {auc:.3f} [{ci[0]:.3f}; {ci[1]:.3f}]")
-            print("    AUCs -> " + " | ".join(aucs_str))
-
-
-if __name__ == "__main__":
-    main()
-
+  }
+}
 
 if __name__ == "__main__":
     main()
