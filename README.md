@@ -1,15 +1,15 @@
 # Emergent Behavior & Self-Modeling Audit (5×5 Grid)
 
-## Status: Open Iterative Audit (Level 1 v3 Reproducible)
+## Status: Level 1 Complete (v4 — Synthetic Control Metric Validation)
 
-> **Transparency note:** Prior summaries (`v2`) are superseded. This repository publishes the full executable script (`run_level1_v3.py`), raw per-seed logs (`level1_v3_results.json`), exact metric definitions, and updated results (`RESULTS_LEVEL1.md`). No claim of prior OSF/Git pre-registration is made for `v1–v3`. Real pre-registration starts with `v4` via a tagged commit (`git tag v3-frozen`) *before* running new benchmarks.
+This repository publishes executable code, raw per-seed logs (`n = 50`), and formal metric definitions validating proxy self-modeling metrics against ablations, null models, and adversarial mimics (including an in-loop internal clock mimic and a behavioral clone). Level 2 evaluation on evolved neural networks remains future work.
 
-### Exact Metric Definitions (see `run_level1_v3.py`)
-- **`task_score`**: `min(1.0, food_collected / 10.0)` — strictly bounded in `[0, 1]`.
-- **`C_pred`**: `|corr(self_state_t, meta_pred_t)|`.
-- **`I_part`**: `max(0, |corr(self_state_t, action_t)| - |corr(shuffled_meta_pred_t, action_t)|)`.
-- **`dT_cf`**: Fraction of steps where counterfactually flipping `self_state` *inside the decision loop* changes the chosen action.
+### Key Findings (v4)
+- **`C_pred` — FAIL** (and `I_part` from `v3` — **FAIL**): Cannot distinguish causal self-modeling from adversarial mimics.
+- **`dT_cf` — PARTIAL**: Verifies causal wiring inside the decision loop, but fails against `mimic_clock_in_loop` (`AUC = 0.500` nominal, `0.498` OOD).
+- **`S_track` (lagged tracking on OOD) — PASS**: Separates `causal_self_model` (`0.976`) from `mimic_clock_in_loop` (`0.863`) and `mimic_cloned` (`0.861`), `AUC = 1.000 [1.000; 1.000]`.
+- **Conclusion:** Only the **joint criterion (`dT_cf` AND OOD `S_track`)** passes all synthetic controls.
 
 ### Reproduce
 ```bash
-python3 run_level1_v3.py
+python3 run_level1_v4.py
