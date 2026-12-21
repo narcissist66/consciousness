@@ -3,6 +3,12 @@
 - **Code:** `run_level1_v4.py`
 - **Raw data:** `level1_v4_results.json` (`n = 50` independent seeds per regime, 10 episodes/seed)
 - **Status:** **Level 1 COMPLETE** (metric validation on synthetic controls). Level 2 (evolved neural networks) is future work.
+- ### Formal Definition of `S_track`
+For an episode of length $T$ with internal state sequence $s_0, \dots, s_{T-1}$ and hidden environment polarity sequence $e_0, \dots, e_{T-1} \in \{-1, +1\}$ (and lag $L = 2$):
+
+$$S_{\text{track}}(L) = \frac{1}{T - L} \sum_{t=L}^{T-1} \mathbb{I}\!\left[\operatorname{sgn}(s_t) = \operatorname{sgn}(e_{t-L})\right]$$
+
+where $\operatorname{sgn}(x) = +1$ if $x \ge 0$ else $-1$, and $\mathbb{I}[\cdot]$ is the indicator function. `S_track` is bounded in $[0, 1]$ (random baseline $\approx 0.50$). It returns `0.0` if $T \le L + 2$.
 
 ## 1. Nominal Benchmark (`nominal_fixed_t20`, fixed shift at `t = 20`)
 
