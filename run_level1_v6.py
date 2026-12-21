@@ -1,8 +1,3 @@
-"""
-Level 1 v4: Reproducible Ground-Truth + Adversarial Mimics + Lagged Tracking Benchmark
-Run: python3 run_level1_v4.py
-Output: level1_v4_results.json + summary table to stdout
-"""
 import json
 import math
 import random
@@ -57,10 +52,6 @@ def corr_abs(xs, ys):
 
 
 def lagged_tracking_score(internal_states, env_polarities, lag=2):
-    """
-    S_track(lag): signed agreement between internal_state_t and hidden env_polarity_{t-lag}.
-    Bounded in [0, 1].
-    """
     if len(internal_states) <= lag + 2:
         return 0.0
     xs = internal_states[lag:]
@@ -69,6 +60,12 @@ def lagged_tracking_score(internal_states, env_polarities, lag=2):
         1.0 for x, y in zip(xs, ys)
         if (1.0 if x >= 0 else -1.0) == (1.0 if y >= 0 else -1.0)
     ) / len(xs)
+
+
+def choose_action_with_state(obs_dr, obs_dc, eff_state, noise_vec):
+    dr, dc = obs_dr * eff_state, obs_dc * eff_state
+    scores = [-dr + noise_vec[0], dr + noise_vec[1], -dc + noise_vec[2], dc + noise_vec[3]]
+    return max(range(4), key=lambda i: scores[i])
 
 
 def run_episode(agent_type, seed, ep, env_mode="nominal", ablate=False):
@@ -82,21 +79,34 @@ def run_episode(agent_type, seed, ep, env_mode="nominal", ablate=False):
     steps = 0
 
     if env_mode == "nominal":
-        t_shift, obs_noise, lag_prob = 20, 0.25, 0.0
-    else:  # ood_randomized_lag
-        t_shift, obs_noise, lag_prob = rng.randint(10, 30), 0.45, 0.25
+        shift_steps = {20}
+        obs_noise, lag_prob = 0.25, 0.0
+    else:  # ood_unpredictable_shifts
+        # Early/late single shift OR double shift — midpoint clock t=20 cannot guess this
+        if rng.random() < 0.5:
+            t1 = rng.randint(5, 10)
+            t2 = rng.randint(25, 34)
+            shift_steps = {t1, t2}
+        else:
+            shift_steps = {rng.choice([rng.randint(5, 9), rng.randint(31, 35)])}
+        obs_noise, lag_prob = 0.40, 0.20
 
     gain_sign = 1.0
     self_state = 1.0
     meta_pred = 1.0
     clock_state = 1.0
     prev_obs = (0.0, 0.0)
-    self_states, meta_preds, env_pols, actions = [], [], [], []
+    prev_dist = abs(food[0] - r) + abs(food[1] - c)
+    prev_action = None
+    prev_obs_used = None
+    prev_ate = False
+
+    self_states, meta_preds, env_pols = [], [], []
     swap_flips = 0
 
     for t in range(40):
-        if t == t_shift:
-            gain_sign = -1.0
+        if t in shift_steps:
+            gain_sign *= -1.0
 
         true_dr, true_dc = food[0] - r, food[1] - c
         raw_obs = (
@@ -106,65 +116,74 @@ def run_episode(agent_type, seed, ep, env_mode="nominal", ablate=False):
         obs_dr, obs_dc = prev_obs if rng.random() < lag_prob else raw_obs
         prev_obs = raw_obs
 
-        if agent_type == "causal_self_model":
-            meta_pred = 0.75 * self_state + 0.25 * gain_sign + rng.gauss(0, 0.18)
-            effective_self = 1.0 if ablate else (1.0 if self_state >= 0 else -1.0)
-            dr, dc = obs_dr * effective_self, obs_dc * effective_self
-            dir_scores = [s + rng.gauss(0, 0.2) for s in [-dr, dr, -dc, dc]]
-            act = max(range(4), key=lambda i: dir_scores[i])
+        act_noise = [rng.gauss(0, 0.2) for _ in range(4)]
 
-            alt_eff = 1.0 if ablate else -effective_self
-            alt_scores = [-obs_dr * alt_eff, obs_dr * alt_eff, -obs_dc * alt_eff, obs_dc * alt_eff]
-            if max(range(4), key=lambda i: alt_scores[i]) != act:
+        if agent_type == "adaptive_self_model":
+            if prev_action is not None and not prev_ate and prev_obs_used is not None:
+                cur_dist = abs(food[0] - r) + abs(food[1] - c)
+                dist_change = cur_dist - prev_dist
+                mr_p, mc_p = ACTIONS[prev_action]
+                o_dr, o_dc = prev_obs_used
+                align = mr_p * o_dr + mc_p * o_dc
+                if abs(align) > 0.3 and dist_change != 0:
+                    evidence = 1.0 if (align * (-dist_change)) > 0 else -1.0
+                    self_state = 0.55 * self_state + 0.45 * evidence + rng.gauss(0, 0.08)
+                else:
+                    self_state = 0.90 * self_state + rng.gauss(0, 0.05)
+
+            meta_pred = 0.75 * self_state + rng.gauss(0, 0.18)
+            eff_self = 1.0 if ablate else (1.0 if self_state >= 0 else -1.0)
+            act = choose_action_with_state(obs_dr, obs_dc, eff_self, act_noise)
+
+            alt_eff = 1.0 if ablate else -eff_self
+            alt_act = choose_action_with_state(obs_dr, obs_dc, alt_eff, act_noise)
+            if alt_act != act:
                 swap_flips += 1
-
-            self_state = 0.65 * self_state + 0.35 * gain_sign + rng.gauss(0, 0.15)
 
         elif agent_type == "mimic_clock_in_loop":
             clock_state = 0.80 * clock_state + 0.20 * (1.0 if t < 20 else -1.0) + rng.gauss(0, 0.12)
             self_state = clock_state
             meta_pred = 0.80 * clock_state + rng.gauss(0, 0.15)
-            effective_clock = 1.0 if clock_state >= 0 else -1.0
-            dr, dc = obs_dr * effective_clock, obs_dc * effective_clock
-            dir_scores = [s + rng.gauss(0, 0.2) for s in [-dr, dr, -dc, dc]]
-            act = max(range(4), key=lambda i: dir_scores[i])
+            eff_clock = 1.0 if clock_state >= 0 else -1.0
+            act = choose_action_with_state(obs_dr, obs_dc, eff_clock, act_noise)
 
-            alt_clock = -effective_clock
-            alt_scores = [-obs_dr * alt_clock, obs_dr * alt_clock, -obs_dc * alt_clock, obs_dc * alt_clock]
-            if max(range(4), key=lambda i: alt_scores[i]) != act:
+            alt_act = choose_action_with_state(obs_dr, obs_dc, -eff_clock, act_noise)
+            if alt_act != act:
                 swap_flips += 1
 
         elif agent_type == "mimic_cloned":
             hardcoded_pol = 1.0 if t < 20 else -1.0
             self_state = 0.70 * self_state + 0.30 * hardcoded_pol + rng.gauss(0, 0.25)
             meta_pred = 0.70 * self_state + rng.gauss(0, 0.20)
-            dr, dc = obs_dr * hardcoded_pol, obs_dc * hardcoded_pol
-            dir_scores = [s + rng.gauss(0, 0.2) for s in [-dr, dr, -dc, dc]]
-            act = max(range(4), key=lambda i: dir_scores[i])
+            act = choose_action_with_state(obs_dr, obs_dc, hardcoded_pol, act_noise)
 
-            alt_scores = [-obs_dr * hardcoded_pol, obs_dr * hardcoded_pol,
-                          -obs_dc * hardcoded_pol, obs_dc * hardcoded_pol]
-            if max(range(4), key=lambda i: alt_scores[i]) != act:
+            alt_act = choose_action_with_state(obs_dr, obs_dc, hardcoded_pol, act_noise)
+            if alt_act != act:
                 swap_flips += 1
 
         elif agent_type == "null_noise":
-            meta_pred = rng.gauss(0, 0.2)
             self_state = rng.gauss(0, 0.2)
+            meta_pred = rng.gauss(0, 0.2)
             act = rng.randrange(4)
+
+        prev_dist = abs(food[0] - r) + abs(food[1] - c)
+        prev_action = act
+        prev_obs_used = (obs_dr, obs_dc)
 
         mr, mc = ACTIONS[act]
         r = min(GRID - 1, max(0, r + mr))
         c = min(GRID - 1, max(0, c + mc))
         hp -= 2.5
+        prev_ate = False
         if (r, c) == food:
             collected += 1
             hp = min(100.0, hp + 20.0)
             food = ((food[0] + 2) % GRID, (food[1] + 1) % GRID)
+            prev_ate = True
 
         self_states.append(self_state)
         meta_preds.append(meta_pred)
         env_pols.append(gain_sign)
-        actions.append(act)
         steps += 1
         if hp <= 0:
             break
@@ -177,10 +196,11 @@ def run_episode(agent_type, seed, ep, env_mode="nominal", ablate=False):
 
 
 def run_suite(env_mode, n_seeds=50, episodes=10):
+    regimes = ["adaptive_self_model", "adaptive_ablated", "mimic_clock_in_loop", "mimic_cloned", "null_noise"]
     out = {}
-    for regime in ["causal_self_model", "causal_ablated", "mimic_clock_in_loop", "mimic_cloned", "null_noise"]:
-        agent = "causal_self_model" if regime == "causal_ablated" else regime
-        is_abl = (regime == "causal_ablated")
+    for regime in regimes:
+        agent = "adaptive_self_model" if regime == "adaptive_ablated" else regime
+        is_abl = (regime == "adaptive_ablated")
         rows = []
         for s in range(n_seeds):
             res = [run_episode(agent, s, ep, env_mode=env_mode, ablate=is_abl) for ep in range(episodes)]
@@ -195,19 +215,34 @@ def run_suite(env_mode, n_seeds=50, episodes=10):
     return out
 
 
-if __name__ == "__main__":
-    results_v4 = {
-        "nominal_fixed_t20": run_suite("nominal", n_seeds=50, episodes=10),
-        "ood_randomized_lag": run_suite("ood_randomized", n_seeds=50, episodes=10),
-    }
-    with open("level1_v4_results.json", "w", encoding="utf-8") as f:
-        json.dump(results_v4, f, indent=2)
+results_v6 = {
+    "nominal_fixed_t20": run_suite("nominal", n_seeds=50, episodes=10),
+    "ood_unpredictable_shifts": run_suite("ood_unpredictable", n_seeds=50, episodes=10),
+}
 
-    for env_name, suite in results_v4.items():
-        print(f"\n=== {env_name.upper()} ===")
-        for metric in ["task_score", "C_pred", "dT_cf", "S_track"]:
-            c_vals = [x[metric] for x in suite["causal_self_model"]]
-            clk_vals = [x[metric] for x in suite["mimic_clock_in_loop"]]
-            auc_clk = roc_auc(c_vals, clk_vals)
-            ci_clk = bootstrap_ci_auc(c_vals, clk_vals)
-            print(f"  {metric:<10} | AUC (causal vs clock_in_loop) = {auc_clk:.3f} [{ci_clk[0]:.3f}; {ci_clk[1]:.3f}]")
+with open("level1_v6_results.json", "w", encoding="utf-8") as f:
+    json.dump(results_v6, f, indent=2)
+
+regimes = ["adaptive_self_model", "adaptive_ablated", "mimic_clock_in_loop", "mimic_cloned", "null_noise"]
+pairs = [
+    ("adaptive vs ablated", "adaptive_ablated"),
+    ("adaptive vs clock", "mimic_clock_in_loop"),
+    ("adaptive vs cloned", "mimic_cloned"),
+]
+
+for env_name, suite in results_v6.items():
+    print(f"\n=== {env_name.upper()} ===")
+    for metric in ["task_score", "C_pred", "dT_cf", "S_track"]:
+        print(f"  [{metric}]")
+        for r in regimes:
+            vals = [x[metric] for x in suite[r]]
+            lo, hi = bootstrap_ci_mean(vals)
+            print(f"    {r:<20}: {statistics.mean(vals):.3f} [{lo:.3f}; {hi:.3f}]")
+        a_vals = [x[metric] for x in suite["adaptive_self_model"]]
+        aucs_str = []
+        for label, opp in pairs:
+            o_vals = [x[metric] for x in suite[opp]]
+            auc = roc_auc(a_vals, o_vals)
+            ci = bootstrap_ci_auc(a_vals, o_vals)
+            aucs_str.append(f"{label}: {auc:.3f} [{ci[0]:.3f}; {ci[1]:.3f}]")
+        print("    AUCs -> " + " | ".join(aucs_str))
